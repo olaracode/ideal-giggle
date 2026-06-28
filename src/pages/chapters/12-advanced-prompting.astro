@@ -1,0 +1,456 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const promptTemplates = `from jinja2 import Environment, StrictUndefined, Template
+from dataclasses import dataclass, field
+from datetime import datetime
+import hashlib
+
+# ── Jinja2 Prompt Templates ───────────────────────────────────────────
+env = Environment(undefined=StrictUndefined)  # Raise on missing variables
+
+CODE_REVIEW_TEMPLATE = env.from_string("""
+<task>Review the following {{ language }} code for quality and correctness.</task>
+
+<code_context>
+Repository: {{ repo_name }}
+File: {{ file_path }}
+Purpose: {{ description }}
+{% if author %}Author: {{ author }}{% endif %}
+</code_context>
+
+<code>
+{{ code }}
+</code>
+
+<review_criteria>
+{% for criterion in criteria %}
+- {{ criterion }}
+{% endfor %}
+</review_criteria>
+
+{% if include_security %}
+<security_note>
+Pay special attention to: SQL injection, XSS, auth bypass, data exposure.
+</security_note>
+{% endif %}
+
+<output_format>
+Return JSON: {"severity": "critical|high|medium|low|clean",
+              "issues": [{"line": N, "type": "...", "fix": "..."}],
+              "summary": "...", "estimated_fix_time": "..."}
+</output_format>
+""")
+
+@dataclass
+class ReviewRequest:
+    code: str
+    language: str = "python"
+    repo_name: str = "unknown"
+    file_path: str = ""
+    description: str = ""
+    author: str | None = None
+    criteria: list[str] = field(default_factory=lambda: [
+        "Correctness and logic",
+        "Error handling",
+        "Type safety",
+        "Performance",
+        "Code clarity",
+    ])
+    include_security: bool = True
+
+def build_review_prompt(request: ReviewRequest) -> str:
+    return CODE_REVIEW_TEMPLATE.render(**request.__dict__)
+
+# ── Prompt Registry with versioning ──────────────────────────────────
+@dataclass
+class PromptVersion:
+    version: str
+    content: str
+    created_at: datetime
+    description: str
+    deprecated: bool = False
+
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self.content.encode()).hexdigest()[:8]
+
+class PromptRegistry:
+    _store: dict[str, list[PromptVersion]] = {}
+
+    @classmethod
+    def register(cls, name: str, version: str, content: str, description: str):
+        cls._store.setdefault(name, []).append(
+            PromptVersion(version, content, datetime.utcnow(), description)
+        )
+
+    @classmethod
+    def get(cls, name: str, version: str = "latest") -> str:
+        versions = cls._store.get(name, [])
+        if not versions:
+            raise KeyError(f"Prompt '{name}' not found")
+        if version == "latest":
+            active = [v for v in versions if not v.deprecated]
+            return active[-1].content
+        return next(v.content for v in versions if v.version == version)
+
+# Register prompts
+PromptRegistry.register("code_review", "1.0", "You are a code reviewer...", "Initial")
+PromptRegistry.register("code_review", "1.1", "You are an expert code reviewer...", "Improved")`;
+
+const structuredOutputs = `from pydantic import BaseModel, ValidationError, Field
+from typing import Literal
+import json
+
+# ── Pydantic schema → JSON Schema → LLM → Pydantic validation ────────
+class CodeIssue(BaseModel):
+    line: int = Field(ge=1)
+    severity: Literal["critical", "high", "medium", "low"]
+    category: Literal["security", "bug", "performance", "style", "correctness"]
+    description: str
+    suggested_fix: str
+
+class ReviewResult(BaseModel):
+    overall_severity: Literal["critical", "high", "medium", "low", "clean"]
+    issues: list[CodeIssue]
+    summary: str
+    estimated_fix_time: str
+
+STRUCTURED_SYSTEM = f"""You are a code reviewer. Analyze code and return ONLY valid JSON.
+
+JSON schema to follow:
+{ReviewResult.model_json_schema()}
+
+Rules:
+- Return ONLY the JSON object — no prose, no markdown
+- Every field is required
+- If no issues: {{"overall_severity":"clean","issues":[],"summary":"...","estimated_fix_time":"0h"}}"""
+
+async def get_structured_review(
+    code: str,
+    max_attempts: int = 3,
+) -> ReviewResult:
+    for attempt in range(max_attempts):
+        try:
+            response = await client.messages.create(
+                model="claude-opus-4-8",
+                max_tokens=2048,
+                system=STRUCTURED_SYSTEM,
+                messages=[
+                    {"role": "user", "content": f"Review this code:\\n\\n{code}"},
+                    {"role": "assistant", "content": "{"},  # Prefill forces JSON
+                ],
+                temperature=0,  # Deterministic for structured output
+            )
+
+            raw = "{" + response.content[0].text
+            return ReviewResult.model_validate_json(raw)
+
+        except (ValidationError, json.JSONDecodeError) as e:
+            if attempt == max_attempts - 1:
+                raise ValueError(f"Failed to parse LLM output after {max_attempts} attempts: {e}")
+
+            # Feed the error back for self-correction
+            messages = [
+                {"role": "user", "content": f"Review:\\n{code}"},
+                {"role": "assistant", "content": "{" + raw[1:]},  # Previous bad output
+                {"role": "user", "content": f"That JSON was invalid: {e}. Return corrected JSON only."},
+                {"role": "assistant", "content": "{"},
+            ]
+            # Retry with error feedback`;
+
+const evaluation = `from dataclasses import dataclass
+from typing import Any
+
+@dataclass
+class EvalResult:
+    score: float       # 0-1
+    reasoning: str
+    passed: bool
+
+JUDGE_SYSTEM = """You are an impartial evaluator of AI assistant responses.
+
+Score each dimension from 1-5:
+- accuracy: Is information correct? (verify against code/facts provided)
+- completeness: Does it fully address the question?
+- code_quality: Is code correct, idiomatic, and complete? (N/A if no code)
+- clarity: Easy to understand?
+- conciseness: Appropriately brief?
+
+Return JSON:
+{
+  "scores": {"accuracy": N, "completeness": N, "code_quality": N, "clarity": N, "conciseness": N},
+  "overall": N,
+  "reasoning": "...",
+  "critical_issues": ["..."]  // empty list if none
+}"""
+
+async def evaluate_response(
+    question: str,
+    response: str,
+    reference: str | None = None,
+    context: dict[str, Any] | None = None,
+) -> EvalResult:
+    """LLM-as-Judge evaluation."""
+    parts = [f"<question>\\n{question}\\n</question>"]
+    if reference:
+        parts.append(f"<reference_answer>\\n{reference}\\n</reference_answer>")
+    if context:
+        parts.append(f"<context>\\n{json.dumps(context, indent=2)}\\n</context>")
+    parts.append(f"<response_to_evaluate>\\n{response}\\n</response_to_evaluate>")
+
+    result = await client.messages.create(
+        model="claude-opus-4-8",
+        system=JUDGE_SYSTEM,
+        max_tokens=512,
+        temperature=0,
+        messages=[{"role": "user", "content": "\\n\\n".join(parts)}],
+    )
+
+    data = json.loads(result.content[0].text)
+    scores = data["scores"]
+    overall = data["overall"] / 5  # Normalize to 0-1
+    return EvalResult(
+        score=overall,
+        reasoning=data["reasoning"],
+        passed=overall >= 0.7 and not data["critical_issues"],
+    )
+
+# Batch evaluation for regression testing
+async def run_eval_suite(test_cases: list[dict]) -> dict:
+    results = await asyncio.gather(*[
+        evaluate_response(tc["question"], tc["response"], tc.get("reference"))
+        for tc in test_cases
+    ])
+    passed = sum(1 for r in results if r.passed)
+    return {
+        "pass_rate": passed / len(results),
+        "avg_score": sum(r.score for r in results) / len(results),
+        "results": results,
+    }`;
+
+const abTesting = `import hashlib
+from enum import StrEnum
+
+class Variant(StrEnum):
+    CONTROL = "control"
+    TREATMENT_A = "treatment_a"
+    TREATMENT_B = "treatment_b"
+
+PROMPTS: dict[Variant, str] = {
+    Variant.CONTROL: "You are a helpful assistant.",
+    Variant.TREATMENT_A: "You are an expert assistant. Be concise and precise.",
+    Variant.TREATMENT_B: "You are a senior engineer. Think step by step before answering.",
+}
+
+def assign_variant(user_id: str, experiment: str = "default") -> Variant:
+    """Deterministic assignment — same user always gets same variant."""
+    key = f"{user_id}:{experiment}"
+    bucket = int(hashlib.md5(key.encode()).hexdigest(), 16) % 100
+
+    if bucket < 34:      return Variant.CONTROL
+    elif bucket < 67:    return Variant.TREATMENT_A
+    else:                return Variant.TREATMENT_B
+
+async def chat_with_experiment(user_id: str, message: str) -> str:
+    variant = assign_variant(user_id)
+    system = PROMPTS[variant]
+
+    response = await client.messages.create(
+        model="claude-opus-4-8",
+        system=system,
+        messages=[{"role": "user", "content": message}],
+        max_tokens=1024,
+    )
+
+    text = response.content[0].text
+
+    # Log experiment data
+    await metrics.track({
+        "experiment": "prompt_comparison",
+        "variant": variant,
+        "user_id": user_id,
+        "input_tokens": response.usage.input_tokens,
+        "output_tokens": response.usage.output_tokens,
+        "response_length": len(text),
+        "timestamp": datetime.utcnow().isoformat(),
+    })
+
+    return text`;
+
+const failureModes = `# ── Failure Mode 1: Hallucination ───────────────────────────────────
+# Symptom: Claude invents API names, statistics, package versions
+# Example: "Use fastapi.middleware.timing import TimingMiddleware"
+#          (doesn't exist)
+
+# Fix 1: Provide grounding context (RAG)
+GROUNDED_SYSTEM = """Answer questions using ONLY the provided documentation.
+If the answer isn't in the docs, say 'I don't know.'
+Never invent API names or function signatures."""
+
+# Fix 2: Ask for citations
+CITATION_SYSTEM = """For every fact you state, include the source.
+If you can't cite it, don't say it."""
+
+# Fix 3: temperature=0 reduces (but doesn't eliminate) hallucination
+
+# ── Failure Mode 2: Instruction Ignoring ─────────────────────────────
+# Symptom: Claude adds preamble despite instructions not to
+# "Of course! Here's the code you requested..."
+
+# Fix 1: Prefill the assistant response
+messages = [
+    {"role": "user", "content": "Write a FastAPI endpoint that..."},
+    {"role": "assistant", "content": "\`\`\`python\\n"},  # Forces code-first response
+]
+
+# Fix 2: Put the constraint at the END
+# Bad: "Don't add preamble. Here's the task: ..."
+# Good: "Here's the task: ... Begin directly with the code, no preamble."
+
+# Fix 3: Use stronger language
+# "Do NOT include any explanation before the code."
+# "IMPORTANT: Start your response with \`\`\`python"
+
+# ── Failure Mode 3: Context Forgetting ───────────────────────────────
+# Symptom: Claude ignores important early context in long conversations
+# Fix: Summarize conversation periodically
+async def summarize_conversation(messages: list[dict]) -> str:
+    summary_response = await client.messages.create(
+        model="claude-haiku-4-5-20251001",  # Cheap model for summarization
+        max_tokens=512,
+        system="Summarize this conversation in bullet points. Keep technical details.",
+        messages=[{"role": "user", "content": json.dumps(messages)}],
+    )
+    return summary_response.content[0].text
+
+# Then prepend summary to new conversation:
+compressed_history = [
+    {"role": "user", "content": f"[Conversation summary]\\n{summary}"},
+    {"role": "assistant", "content": "Understood. Continuing from where we left off."},
+    # Only recent messages
+    *messages[-4:],
+]
+
+# ── Failure Mode 4: Format Non-Compliance ────────────────────────────
+# Symptom: Claude returns markdown when you asked for JSON
+# Fix: Structured prefill + validation + retry
+# (See Chapter 12 structured outputs section)
+
+# ── Failure Mode 5: Over-hedging ─────────────────────────────────────
+# Symptom: "As an AI, I should mention that..." / "Please consult..."
+# Fix: Explicit instruction
+CONFIDENT_SYSTEM = """
+You are a senior engineer. Speak directly and confidently.
+Do NOT add caveats like "As an AI..." or "You should consult..."
+Do NOT add disclaimers unless there is a genuine safety concern.
+Give your best answer directly.
+"""`;
+---
+
+<BookLayout title="Advanced Prompting" chapterNum="12" description="Jinja2 prompt templates, structured Pydantic outputs, LLM-as-judge evaluation, A/B testing prompts, and common failure modes with fixes.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 12 · Prompt Engineering</div>
+    <h1 class="chapter-title">Advanced Prompting</h1>
+    <p class="chapter-description">Production prompting: Jinja2 templates with versioning, Pydantic-validated structured outputs with retry, LLM-as-judge evaluation, deterministic A/B testing, and the five failure modes that plague LLM applications.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">📄 Prompt Templates & Versioning</h2>
+    <p>Hardcoded prompt strings become unmaintainable at scale. Use Jinja2 templates for parameterized prompts and a registry for version control.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · prompts/registry.py</div>
+      <Code code={promptTemplates} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Production Pattern</div>
+        <p>Store prompts in a database or config files — not in source code. This lets you update prompts without deploying. Use fingerprinting (SHA256 of content) to detect prompt drift in logs. When a prompt version changes, re-run your eval suite to catch regressions before they hit users.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🏗️ Structured Outputs with Pydantic</h2>
+    <p>JSON output from LLMs needs validation. Combine Pydantic schemas with retry logic and assistant prefill for reliable structured output.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · structured output + retry</div>
+      <Code code={structuredOutputs} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>Three techniques together for maximum JSON reliability: (1) pass the Pydantic schema in the prompt, (2) use assistant prefill <code>&#123;"role": "assistant", "content": "&#123;"&#125;</code> to force JSON from the first character, (3) on parse failure, show Claude the broken output and error — self-correction works ~90% of the time.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">⚖️ LLM-as-Judge Evaluation</h2>
+    <p>Manually evaluating LLM output doesn't scale. Use a second LLM call (often with a more capable model) to score responses on quality dimensions.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · evaluation + batch eval suite</div>
+      <Code code={evaluation} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🧪 A/B Testing Prompts</h2>
+    <p>Deterministic assignment (same user always gets same variant) ensures consistent experience and prevents the "it worked for me" problem when debugging.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · prompt A/B testing</div>
+      <Code code={abTesting} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🐛 Common LLM Failure Modes</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · failure modes + fixes</div>
+      <Code code={failureModes} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">Failure Mode Quick Reference</h3>
+    <table class="data-table">
+      <thead><tr><th>Failure</th><th>Symptom</th><th>Fix</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>Hallucination</td>
+          <td>Invented APIs, wrong facts</td>
+          <td>RAG grounding, citations, temp=0</td>
+        </tr>
+        <tr>
+          <td>Instruction ignoring</td>
+          <td>"Of course!" preambles</td>
+          <td>Prefill + recency placement</td>
+        </tr>
+        <tr>
+          <td>Context forgetting</td>
+          <td>Ignores early instructions</td>
+          <td>Summarize + compress history</td>
+        </tr>
+        <tr>
+          <td>Format non-compliance</td>
+          <td>Markdown instead of JSON</td>
+          <td>Prefill + validate + retry</td>
+        </tr>
+        <tr>
+          <td>Over-hedging</td>
+          <td>"As an AI..." disclaimers</td>
+          <td>Explicit confidence instruction</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>If asked "how would you improve LLM output quality?", structure your answer around three pillars: (1) <strong>Prompt quality</strong> — few-shot examples, XML structure, specific format instructions; (2) <strong>Validation</strong> — Pydantic schemas, retry on parse failure; (3) <strong>Evaluation</strong> — LLM-as-judge, regression test suite, A/B testing. This shows systematic thinking, not just prompt hacks.</p>
+      </div>
+    </div>
+
+  </div>
+</BookLayout>

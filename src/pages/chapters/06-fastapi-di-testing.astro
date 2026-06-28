@@ -1,0 +1,428 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const dependsBasics = `from fastapi import Depends, Query, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# ── Basic dependency ──────────────────────────────────────────────────
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    async with AsyncSessionLocal() as session:
+        yield session  # Cleanup (rollback/close) happens AFTER route returns
+
+# ── Dependency with sub-dependency ───────────────────────────────────
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db),   # Sub-dependency
+) -> User:
+    payload = decode_token(token)
+    return await user_repo.get_or_raise(int(payload["sub"]))
+
+# ── Caching behavior ──────────────────────────────────────────────────
+# use_cache=True (default): if get_db is depended on by multiple things
+# in the same request, FastAPI calls it ONCE and shares the result.
+#
+# use_cache=False: always creates a new instance
+async def get_fresh_db(
+    db: AsyncSession = Depends(get_db, use_cache=False)
+) -> AsyncSession:
+    return db
+
+# ── Class-based dependencies ─────────────────────────────────────────
+class PaginationParams:
+    def __init__(
+        self,
+        page: int = Query(default=1, ge=1),
+        size: int = Query(default=20, ge=1, le=100),
+    ):
+        self.offset = (page - 1) * size
+        self.limit = size
+        self.page = page
+        self.size = size
+
+@router.get("/messages")
+async def list_messages(
+    pagination: PaginationParams = Depends(),  # No explicit function needed
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    messages = await message_repo.get_all(
+        user_id=current_user.id,
+        offset=pagination.offset,
+        limit=pagination.limit,
+    )
+    return {"data": messages, "page": pagination.page, "size": pagination.size}`;
+
+const dependencyChain = `# Full dependency chain for a protected endpoint
+# FastAPI builds this as a DAG and resolves in parallel where possible
+
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    async with AsyncSessionLocal() as session:
+        yield session
+
+async def get_user_repo(db: AsyncSession = Depends(get_db)) -> UserRepository:
+    return UserRepository(db)
+
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    repo: UserRepository = Depends(get_user_repo),
+) -> User:
+    payload = decode_token(token, TOKEN_TYPE_ACCESS)
+    return await repo.get_or_raise(int(payload["sub"]))
+
+async def get_current_active_user(
+    user: User = Depends(get_current_user),
+) -> User:
+    if not user.is_active:
+        raise HTTPException(403, "Account is disabled")
+    return user
+
+async def get_admin_user(
+    user: User = Depends(get_current_active_user),
+) -> User:
+    if user.role != UserRole.ADMIN:
+        raise HTTPException(403, "Admin access required")
+    return user
+
+# ── Router-level dependencies (apply to ALL routes in router) ────────
+admin_router = APIRouter(
+    prefix="/admin",
+    dependencies=[Depends(get_admin_user)],  # Every route checks admin
+)
+
+@admin_router.get("/stats")  # No auth args needed — already enforced
+async def get_stats(db: AsyncSession = Depends(get_db)): ...
+
+@admin_router.delete("/users/{id}")  # Same
+async def delete_user(id: int, db: AsyncSession = Depends(get_db)): ...`;
+
+const conftest = `# tests/conftest.py
+import asyncio
+import pytest
+import pytest_asyncio
+from typing import AsyncGenerator
+from httpx import AsyncClient, ASGITransport
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+
+from app.main import app
+from app.db.base import Base
+from app.db.session import get_db
+from app.core.security import get_password_hash
+from app.models.user import User
+
+# ── Test database ─────────────────────────────────────────────────────
+TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
+
+@pytest.fixture(scope="session")
+def event_loop_policy():
+    return asyncio.DefaultEventLoopPolicy()
+
+@pytest_asyncio.fixture(scope="session")
+async def test_engine():
+    engine = create_async_engine(TEST_DB_URL, echo=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    await engine.dispose()
+
+@pytest_asyncio.fixture
+async def db(test_engine) -> AsyncGenerator[AsyncSession, None]:
+    """Per-test session that rolls back after each test."""
+    async_session = async_sessionmaker(test_engine, expire_on_commit=False)
+    async with async_session() as session:
+        async with session.begin():
+            yield session
+            await session.rollback()  # Undo all test data
+
+# ── Override get_db to use test session ───────────────────────────────
+@pytest_asyncio.fixture
+async def client(db: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+    def override_get_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as c:
+        yield c
+
+    app.dependency_overrides.clear()
+
+# ── Test data factories ───────────────────────────────────────────────
+@pytest_asyncio.fixture
+async def test_user(db: AsyncSession) -> User:
+    user = User(
+        email="test@example.com",
+        hashed_password=get_password_hash("TestPass123!"),
+        full_name="Test User",
+        role="user",
+        is_active=True,
+    )
+    db.add(user)
+    await db.flush()
+    return user
+
+@pytest_asyncio.fixture
+async def auth_headers(client: AsyncClient, test_user: User) -> dict[str, str]:
+    response = await client.post("/api/v1/auth/token", data={
+        "username": test_user.email,
+        "password": "TestPass123!",
+    })
+    assert response.status_code == 200
+    token = response.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}`;
+
+const testExamples = `# tests/test_auth.py
+import pytest
+from httpx import AsyncClient
+
+@pytest.mark.asyncio
+async def test_register_user(client: AsyncClient):
+    response = await client.post("/api/v1/users/register", json={
+        "email": "new@example.com",
+        "password": "StrongP@ss1",
+        "full_name": "New User",
+    })
+    assert response.status_code == 201
+    data = response.json()
+    assert data["email"] == "new@example.com"
+    assert "hashed_password" not in data  # Never expose this!
+    assert "id" in data
+
+@pytest.mark.asyncio
+async def test_login_returns_tokens(client: AsyncClient, test_user):
+    response = await client.post("/api/v1/auth/token", data={
+        "username": test_user.email,
+        "password": "TestPass123!",
+    })
+    assert response.status_code == 200
+    data = response.json()
+    assert "access_token" in data
+    assert "refresh_token" in data
+    assert data["token_type"] == "bearer"
+
+@pytest.mark.asyncio
+async def test_login_wrong_password(client: AsyncClient, test_user):
+    response = await client.post("/api/v1/auth/token", data={
+        "username": test_user.email,
+        "password": "WrongPassword",
+    })
+    assert response.status_code == 401
+
+@pytest.mark.asyncio
+async def test_get_current_user(client: AsyncClient, test_user, auth_headers):
+    response = await client.get("/api/v1/users/me", headers=auth_headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["email"] == test_user.email
+
+@pytest.mark.asyncio
+async def test_protected_endpoint_requires_auth(client: AsyncClient):
+    response = await client.get("/api/v1/users/me")  # No auth header
+    assert response.status_code == 401
+
+# tests/test_chat_stream.py
+import json
+
+@pytest.mark.asyncio
+async def test_chat_stream(client: AsyncClient, auth_headers, monkeypatch):
+    # Mock Anthropic client to avoid real API calls
+    async def mock_stream(messages):
+        for word in ["Hello", " from", " Claude!"]:
+            yield word
+
+    monkeypatch.setattr("app.services.chat_service.ChatService.stream_response", mock_stream)
+
+    chunks = []
+    async with client.stream(
+        "POST", "/api/v1/chat/stream",
+        json={"message": "Hi!"},
+        headers=auth_headers,
+    ) as response:
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers["content-type"]
+        async for line in response.aiter_lines():
+            if line.startswith("data: "):
+                data = json.loads(line[6:])
+                chunks.append(data)
+
+    assert len(chunks) > 0
+    token_chunks = [c for c in chunks if c.get("type") != "done"]
+    assert len(token_chunks) > 0`;
+
+const depOverrides = `# ── Overriding auth for testing ──────────────────────────────────────
+from app.dependencies.auth import get_current_user
+
+@pytest_asyncio.fixture
+async def client_as_admin(db: AsyncSession, admin_user: User):
+    """Client pre-authenticated as admin — no JWT needed."""
+    async def override_auth():
+        return admin_user  # Bypass token verification entirely
+
+    app.dependency_overrides[get_current_user] = override_auth
+    app.dependency_overrides[get_db] = lambda: db
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+
+    app.dependency_overrides.clear()
+
+# ── Overriding external services ──────────────────────────────────────
+from app.services.llm_service import LLMService
+
+class MockLLMService:
+    async def stream_response(self, messages):
+        for word in ["Mock", " response"]:
+            yield word
+
+    async def create(self, messages):
+        return "Mock response"
+
+@pytest_asyncio.fixture
+async def client_with_mock_llm(db, test_user):
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[LLMService] = MockLLMService
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+
+    app.dependency_overrides.clear()`;
+---
+
+<BookLayout title="FastAPI — Dependency Injection & Testing" chapterNum="06" description="Depends() in depth, dependency chains, pytest with AsyncClient, dependency overrides, and testing streaming endpoints.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 06 · FastAPI</div>
+    <h1 class="chapter-title">FastAPI — DI & Testing</h1>
+    <p class="chapter-description">FastAPI's dependency injection is one of its killer features. Master <code>Depends()</code>, learn to build layered dependency chains, and write async tests that actually catch bugs.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">🔗 <code>Depends()</code> Deep Dive</h2>
+    <p>FastAPI's dependency injection builds a <strong>DAG (directed acyclic graph)</strong> of your dependencies and resolves them in the right order — running independent ones in parallel, sharing results within a request via caching.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/dependencies/</div>
+      <Code code={dependsBasics} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-info">
+      <div class="callout-icon">ℹ️</div>
+      <div class="callout-body">
+        <div class="callout-label">How Yield Dependencies Work</div>
+        <p>Everything <em>before</em> <code>yield</code> runs before the route handler. Everything <em>after</em> <code>yield</code> runs after the response is sent — even if the route raised an exception. This is how <code>get_db()</code> ensures the session is always closed.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🏗️ Layered Dependency Chains</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/dependencies/ (full chain)</div>
+      <Code code={dependencyChain} lang="python" theme="github-dark" />
+    </div>
+
+    <!-- DI graph SVG -->
+    <div class="diagram">
+      <div class="diagram-title">FastAPI Dependency Resolution Graph</div>
+      <svg viewBox="0 0 680 220" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:680px;display:block;margin:0 auto;">
+        <defs>
+          <marker id="da" markerWidth="7" markerHeight="6" refX="5" refY="3" orient="auto">
+            <path d="M0,0 L7,3 L0,6 Z" fill="#6366f1"/>
+          </marker>
+        </defs>
+        <!-- Route handler -->
+        <rect x="10" y="85" width="120" height="44" rx="7" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.5"/>
+        <text x="70" y="103" text-anchor="middle" fill="#a5b4fc" font-size="11" font-weight="700">Route Handler</text>
+        <text x="70" y="119" text-anchor="middle" fill="#64748b" font-size="9">@router.post()</text>
+
+        <!-- get_admin_user -->
+        <rect x="170" y="40" width="130" height="44" rx="7" fill="#1f2937" stroke="#ef4444" stroke-width="1.5"/>
+        <text x="235" y="58" text-anchor="middle" fill="#f87171" font-size="11" font-weight="700">get_admin_user</text>
+        <text x="235" y="74" text-anchor="middle" fill="#64748b" font-size="9">role == ADMIN check</text>
+
+        <!-- get_current_active_user -->
+        <rect x="170" y="130" width="130" height="44" rx="7" fill="#1f2937" stroke="#f59e0b" stroke-width="1.5"/>
+        <text x="235" y="148" text-anchor="middle" fill="#fbbf24" font-size="10" font-weight="700">get_current_active</text>
+        <text x="235" y="164" text-anchor="middle" fill="#64748b" font-size="9">is_active check</text>
+
+        <!-- get_current_user -->
+        <rect x="345" y="85" width="130" height="44" rx="7" fill="#1e3a5f" stroke="#3b82f6" stroke-width="1.5"/>
+        <text x="410" y="103" text-anchor="middle" fill="#93c5fd" font-size="11" font-weight="700">get_current_user</text>
+        <text x="410" y="119" text-anchor="middle" fill="#64748b" font-size="9">decode JWT</text>
+
+        <!-- get_db -->
+        <rect x="520" y="55" width="100" height="44" rx="7" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="570" y="73" text-anchor="middle" fill="#6ee7b7" font-size="11" font-weight="700">get_db</text>
+        <text x="570" y="89" text-anchor="middle" fill="#64748b" font-size="9">AsyncSession</text>
+
+        <!-- oauth2_scheme -->
+        <rect x="520" y="120" width="100" height="44" rx="7" fill="#3b1f5e" stroke="#8b5cf6" stroke-width="1.5"/>
+        <text x="570" y="138" text-anchor="middle" fill="#c4b5fd" font-size="10" font-weight="700">oauth2_scheme</text>
+        <text x="570" y="154" text-anchor="middle" fill="#64748b" font-size="9">Bearer token</text>
+
+        <!-- Arrows -->
+        <line x1="130" y1="97" x2="168" y2="68" stroke="#6366f1" stroke-width="1.5" marker-end="url(#da)"/>
+        <line x1="130" y1="107" x2="168" y2="145" stroke="#6366f1" stroke-width="1.5" marker-end="url(#da)"/>
+        <line x1="300" y1="62" x2="343" y2="96" stroke="#ef4444" stroke-width="1.5" marker-end="url(#da)"/>
+        <line x1="300" y1="152" x2="343" y2="118" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#da)"/>
+        <line x1="475" y1="97" x2="518" y2="77" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#da)"/>
+        <line x1="475" y1="111" x2="518" y2="133" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#da)"/>
+      </svg>
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>FastAPI resolves the dependency graph before calling the route. If <code>get_db</code> is needed by both <code>get_current_user</code> and the route directly, FastAPI calls it <strong>once</strong> (with <code>use_cache=True</code>) and shares the same session. This prevents duplicate sessions per request.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🧪 pytest Setup</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · tests/conftest.py</div>
+      <Code code={conftest} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">✅ Test Examples</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · tests/test_auth.py + test_chat_stream.py</div>
+      <Code code={testExamples} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🔄 Dependency Overrides</h2>
+    <p>The killer feature for testing: swap any dependency with a test version. Mock auth, mock the database, mock external APIs — all without changing production code.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · tests/conftest.py (overrides)</div>
+      <Code code={depOverrides} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Production Pattern</div>
+        <p>Always clear overrides in teardown: <code>app.dependency_overrides.clear()</code>. Leaked overrides affect other tests. Use fixtures with cleanup to guarantee this — the <code>yield</code> pattern in pytest fixtures runs cleanup even if the test fails.</p>
+      </div>
+    </div>
+
+    <h3 class="sub-title">Testing Checklist</h3>
+    <table class="data-table">
+      <thead><tr><th>What to test</th><th>How</th></tr></thead>
+      <tbody>
+        <tr><td>Happy path CRUD</td><td>AsyncClient + assert status + body</td></tr>
+        <tr><td>Auth enforcement</td><td>Request without headers → 401</td></tr>
+        <tr><td>Validation errors</td><td>Bad payload → 422 with field details</td></tr>
+        <tr><td>Business logic</td><td>Direct service layer unit tests</td></tr>
+        <tr><td>Streaming endpoints</td><td><code>client.stream()</code> + collect chunks</td></tr>
+        <tr><td>External APIs</td><td><code>monkeypatch</code> or <code>dependency_overrides</code></td></tr>
+        <tr><td>Database isolation</td><td>Rollback after each test</td></tr>
+      </tbody>
+    </table>
+
+  </div>
+</BookLayout>

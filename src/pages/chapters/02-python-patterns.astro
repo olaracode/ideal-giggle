@@ -1,0 +1,535 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const mutableDefault = `# THE TRAP — default list is created ONCE at function definition
+def append_to(item, lst=[]):
+    lst.append(item)
+    return lst
+
+print(append_to(1))   # [1]
+print(append_to(2))   # [1, 2]  ← surprise! same list
+print(append_to(3))   # [1, 2, 3]
+
+# Proof: inspect __defaults__
+print(append_to.__defaults__)  # ([1, 2, 3],)
+
+# THE FIX
+def append_to_fixed(item: object, lst: list | None = None) -> list:
+    if lst is None:
+        lst = []
+    lst.append(item)
+    return lst
+
+print(append_to_fixed(1))  # [1]
+print(append_to_fixed(2))  # [2]  ← fresh list every call`;
+
+const lateClosure = `# THE TRAP — all closures capture the variable 'i' by reference
+funcs_bad = [lambda: i for i in range(5)]
+print([f() for f in funcs_bad])  # [4, 4, 4, 4, 4] — all see i=4 (final value)
+
+# FIX 1 — default argument captures VALUE at definition time
+funcs_fixed = [lambda i=i: i for i in range(5)]
+print([f() for f in funcs_fixed])  # [0, 1, 2, 3, 4]
+
+# FIX 2 — functools.partial
+import functools
+def make_handler(index: int):
+    return lambda: f"Handler {index}"
+
+handlers = [functools.partial(lambda i: f"Handler {i}", i) for i in range(5)]
+
+# Real scenario: event handlers in a loop
+buttons = ["Save", "Load", "Delete"]
+
+# Wrong: all click handlers call the same 'label' variable
+bad_handlers = {btn: (lambda: label) for label in buttons}
+# Fixed: capture label at bind time
+good_handlers = {btn: (lambda label=label: label) for label in buttons}`;
+
+const slots = `import sys
+
+class WithDict:
+    """Default Python object — has __dict__"""
+    def __init__(self, x: float, y: float, z: float):
+        self.x = x
+        self.y = y
+        self.z = z
+
+class WithSlots:
+    """Optimized with __slots__ — no __dict__"""
+    __slots__ = ('x', 'y', 'z')
+
+    def __init__(self, x: float, y: float, z: float):
+        self.x = x
+        self.y = y
+        self.z = z
+
+d = WithDict(1.0, 2.0, 3.0)
+s = WithSlots(1.0, 2.0, 3.0)
+
+print(f"WithDict size:  {sys.getsizeof(d) + sys.getsizeof(d.__dict__)}")  # ~296 bytes
+print(f"WithSlots size: {sys.getsizeof(s)}")  # ~72 bytes — ~4x smaller
+
+# __slots__ prevents adding arbitrary attributes
+try:
+    s.w = 99  # AttributeError: 'WithSlots' has no attribute 'w'
+except AttributeError as e:
+    print(e)
+
+# INHERITANCE GOTCHA — must redeclare slots in subclasses
+class EmbeddingVector(WithSlots):
+    __slots__ = ('label', 'norm')  # Only declare NEW slots
+    # If you omit __slots__ here, Python creates __dict__ again!
+
+    def __init__(self, x, y, z, label: str):
+        super().__init__(x, y, z)
+        self.label = label
+        self.norm = (x**2 + y**2 + z**2) ** 0.5
+
+# Memory benchmark — 1 million vectors
+import tracemalloc
+tracemalloc.start()
+vectors = [WithSlots(i/1e6, i/2e6, i/3e6) for i in range(1_000_000)]
+current, peak = tracemalloc.get_traced_memory()
+print(f"__slots__  peak: {peak / 1024 / 1024:.1f} MB")
+tracemalloc.stop()`;
+
+const abc = `from abc import ABC, abstractmethod
+from typing import Any
+
+# Abstract interface for vector stores
+class VectorStore(ABC):
+    """Abstract base for all vector database backends."""
+
+    @abstractmethod
+    async def upsert(
+        self,
+        id: str,
+        vector: list[float],
+        metadata: dict[str, Any],
+    ) -> None:
+        """Insert or update a vector with metadata."""
+        ...
+
+    @abstractmethod
+    async def query(
+        self,
+        vector: list[float],
+        top_k: int = 10,
+        filter: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Find the k nearest vectors."""
+        ...
+
+    @abstractmethod
+    async def delete(self, id: str) -> None: ...
+
+    @abstractmethod
+    async def count(self) -> int: ...
+
+    # Non-abstract method — shared logic all implementations get
+    async def upsert_batch(
+        self,
+        items: list[tuple[str, list[float], dict]],
+        batch_size: int = 100,
+    ) -> None:
+        for i in range(0, len(items), batch_size):
+            batch = items[i:i + batch_size]
+            for id_, vector, metadata in batch:
+                await self.upsert(id_, vector, metadata)
+
+# Concrete implementations
+class ChromaVectorStore(VectorStore):
+    def __init__(self, collection_name: str):
+        import chromadb
+        self._client = chromadb.Client()
+        self._col = self._client.get_or_create_collection(collection_name)
+
+    async def upsert(self, id, vector, metadata):
+        self._col.upsert(ids=[id], embeddings=[vector], metadatas=[metadata])
+
+    async def query(self, vector, top_k=10, filter=None):
+        results = self._col.query(query_embeddings=[vector], n_results=top_k, where=filter)
+        return [{"id": id_, "metadata": meta, "distance": dist}
+                for id_, meta, dist in zip(
+                    results["ids"][0], results["metadatas"][0], results["distances"][0]
+                )]
+
+    async def delete(self, id): self._col.delete(ids=[id])
+    async def count(self): return self._col.count()
+
+# Protocol alternative — structural typing (duck typing with type safety)
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class Embeddable(Protocol):
+    """Anything that can be converted to a vector."""
+    def to_text(self) -> str: ...
+
+class Document:
+    def __init__(self, content: str, title: str):
+        self.content = content
+        self.title = title
+
+    def to_text(self) -> str:
+        return f"{self.title}\\n\\n{self.content}"
+
+# isinstance check works with @runtime_checkable
+doc = Document("Hello", "World")
+print(isinstance(doc, Embeddable))  # True — no inheritance needed!`;
+
+const functools_ = `import functools
+import time
+from typing import Callable, TypeVar
+
+# ── lru_cache: memoize expensive operations ──────────────────────────
+@functools.cache  # Python 3.9+ — unbounded LRU
+def fibonacci(n: int) -> int:
+    if n < 2: return n
+    return fibonacci(n-1) + fibonacci(n-2)
+
+@functools.lru_cache(maxsize=512)  # Bounded cache — evicts LRU
+def get_embedding(text: str) -> tuple[float, ...]:
+    """Cache expensive embedding API calls."""
+    # In production: call embedding API here
+    return tuple(hash(c) / 1e15 for c in text[:10])
+
+# Cache info
+print(get_embedding.cache_info())  # CacheInfo(hits=0, misses=0, maxsize=512, currsize=0)
+get_embedding("hello")
+get_embedding("hello")             # Cache hit
+print(get_embedding.cache_info())  # CacheInfo(hits=1, misses=1, ...)
+
+# ── partial: fix some arguments ──────────────────────────────────────
+import anthropic
+
+client = anthropic.AsyncAnthropic()
+
+# Create specialized callers with defaults baked in
+create_haiku = functools.partial(
+    client.messages.create,
+    model="claude-haiku-4-5-20251001",
+    max_tokens=256,
+)
+
+create_opus = functools.partial(
+    client.messages.create,
+    model="claude-opus-4-8",
+    max_tokens=4096,
+    temperature=0.3,
+)
+
+# Usage — only provide what changes
+# await create_haiku(messages=[{"role": "user", "content": "Quick question"}])
+
+# ── wraps: preserve metadata through decorators ───────────────────────
+def without_wraps(func):
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper  # wrapper.__name__ == 'wrapper' ← LOSES metadata!
+
+def with_wraps(func):
+    @functools.wraps(func)  # Copies __name__, __doc__, __annotations__, __module__
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper
+
+@without_wraps
+def foo():
+    """Important docstring."""
+    pass
+
+@with_wraps
+def bar():
+    """Important docstring."""
+    pass
+
+print(foo.__name__, foo.__doc__)   # wrapper  None  ← broken
+print(bar.__name__, bar.__doc__)   # bar  Important docstring.  ← preserved
+
+# This matters for: FastAPI (reads __name__), pytest, logging, debugging
+
+# ── reduce: fold a sequence ───────────────────────────────────────────
+from functools import reduce
+
+# Build a dict from a list of (key, value) pairs
+pairs = [("a", 1), ("b", 2), ("c", 3)]
+result = reduce(lambda acc, kv: {**acc, kv[0]: kv[1]}, pairs, {})
+print(result)  # {'a': 1, 'b': 2, 'c': 3}
+
+# Compose functions: f(g(h(x)))
+def compose(*fns: Callable) -> Callable:
+    return reduce(lambda f, g: lambda x: f(g(x)), fns)
+
+strip_lower_split = compose(str.split, str.lower, str.strip)
+print(strip_lower_split("  Hello World  "))  # ['hello', 'world']`;
+
+const traps = `# ── is vs == ─────────────────────────────────────────────────────────
+# CPython interns small integers (-5 to 256) and some strings
+a, b = 256, 256
+print(a is b)   # True  (interned)
+a, b = 257, 257
+print(a is b)   # False (NOT guaranteed — CPython implementation detail)
+
+# Rule: use 'is' ONLY for None, True, False, Enum members
+# Use '==' for value comparison of everything else
+x = None
+if x is None: print("correct!")       # ← right
+if x == None: print("works but meh")  # ← works, but not idiomatic
+
+# ── copy vs deepcopy ──────────────────────────────────────────────────
+import copy
+
+original = {"messages": [{"role": "user", "content": "Hello"}]}
+
+shallow = copy.copy(original)          # New dict, same list object
+deep = copy.deepcopy(original)         # Fully independent clone
+
+shallow["messages"].append({"role": "assistant", "content": "Hi!"})
+print(len(original["messages"]))  # 2 — MODIFIED! shallow shares inner list
+print(len(deep["messages"]))      # 1 — untouched
+
+# ── List multiplication gotcha ────────────────────────────────────────
+# 3 references to the SAME inner list!
+bad_matrix = [[0] * 3] * 3
+bad_matrix[0][0] = 99
+print(bad_matrix)  # [[99,0,0],[99,0,0],[99,0,0]] — all rows changed!
+
+# Fix: list comprehension creates independent lists
+good_matrix = [[0] * 3 for _ in range(3)]
+good_matrix[0][0] = 99
+print(good_matrix)  # [[99,0,0],[0,0,0],[0,0,0]]  ✓
+
+# ── Walrus operator scope ─────────────────────────────────────────────
+data = [1, 2, 3, 4, 5, 6]
+
+# Without walrus — processes list twice
+if len(data) > 3:
+    print(f"Long list: {len(data)} items")
+
+# With walrus — computes once, scope leaks to enclosing block
+if (n := len(data)) > 3:
+    print(f"Long list: {n} items")
+
+# Useful in while loops
+import re
+text = "user: hello\\nassistant: hi\\nuser: bye"
+lines = iter(text.splitlines())
+while line := next(lines, None):
+    if match := re.match(r'(\\w+): (.+)', line):
+        role, content = match.groups()
+
+# ── String interning ──────────────────────────────────────────────────
+s1 = "hello"
+s2 = "hello"
+print(s1 is s2)   # True  — CPython interns string literals
+
+s3 = "hello world"  # spaces → may not be interned
+s4 = "hello world"
+print(s3 is s4)   # True in CPython (interns at compile time) but DON'T rely on it
+
+# ── del doesn't always free memory immediately ────────────────────────
+import gc
+
+class Resource:
+    def __del__(self):
+        print("Resource freed!")
+
+r1 = Resource()
+r2 = r1          # Second reference
+del r1            # Decrements refcount to 1 — NOT freed yet
+print("after del r1")
+del r2            # Refcount hits 0 → __del__ called immediately (CPython)
+
+# Circular references need the cycle GC
+class Node:
+    def __init__(self):
+        self.next = None
+
+a = Node(); b = Node()
+a.next = b; b.next = a   # Cycle: a ↔ b
+del a, b                  # Refcount won't hit 0 — cycle GC needed
+gc.collect()              # Force cycle collection`;
+---
+
+<BookLayout title="Python Patterns & Gotchas" chapterNum="02" description="Mutable defaults, late binding, __slots__, ABCs, functools, and the interview traps that catch everyone.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 02 · Python</div>
+    <h1 class="chapter-title">Python Patterns & Gotchas</h1>
+    <p class="chapter-description">The tricky corners of Python that separate confident developers from the ones who say "I know Python" — and the professional patterns that solve them.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">🪤 Mutable Default Arguments</h2>
+    <p>One of the most common Python bugs. Default argument values are evaluated <strong>once</strong> at function definition time, not on each call. If the default is a mutable object (list, dict, set), it's shared across every call that doesn't pass the argument.</p>
+
+    <div class="callout callout-warn">
+      <div class="callout-icon">⚠️</div>
+      <div class="callout-body">
+        <div class="callout-label">Classic Gotcha</div>
+        <p>This trips up developers with 2–5 years of Python experience. Interviewers love it because it reveals whether you truly understand Python's execution model.</p>
+      </div>
+    </div>
+
+    <div class="code-wrap">
+      <div class="code-label">python · mutable_default.py</div>
+      <Code code={mutableDefault} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>If asked "what's wrong with <code>def foo(x, items=[])</code>", explain: defaults are stored in <code>foo.__defaults__</code> as a tuple — the same objects every call. The fix is <code>items=None</code> and assign inside.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🔗 Late Binding Closures</h2>
+    <p>Python closures capture variables by <strong>name</strong>, not by value. In a loop, by the time the closure runs, the loop variable has its final value — not the value at closure creation.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · late_binding.py</div>
+      <Code code={lateClosure} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Production Pattern</div>
+        <p>The <code>lambda i=i: i</code> pattern is idiomatic Python for capturing loop variables. Default arguments are evaluated at definition time — binding the current value. This is not a hack; it's by design.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🎰 <code>__slots__</code> — Memory Optimization</h2>
+    <p>By default, every Python instance has a <code>__dict__</code> — a hash map storing attribute names and values. This is flexible but uses 200–300 bytes of overhead per object. <code>__slots__</code> replaces it with fixed descriptors, cutting memory by 3–4×.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · slots.py</div>
+      <Code code={slots} lang="python" theme="github-dark" />
+    </div>
+
+    <table class="data-table">
+      <thead>
+        <tr><th>Feature</th><th><code>__dict__</code> (default)</th><th><code>__slots__</code></th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Memory per instance</td><td>~232–296 bytes</td><td>~56–72 bytes</td></tr>
+        <tr><td>Attribute access speed</td><td>Dict lookup</td><td>Direct offset (~20% faster)</td></tr>
+        <tr><td>Add new attributes</td><td>Yes</td><td>No (AttributeError)</td></tr>
+        <tr><td>Pickling</td><td>Works</td><td>Needs <code>__getstate__</code></td></tr>
+        <tr><td>Best for</td><td>General use</td><td>High-volume value objects</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>Mention LLM use cases: storing millions of embedding vectors or document chunks where you need <code>id</code>, <code>vector</code>, <code>metadata</code>. <code>__slots__</code> can save gigabytes of RAM at scale.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🏛️ Abstract Base Classes (ABC)</h2>
+    <p>ABCs define a contract — a set of methods a class <em>must</em> implement. Python enforces this at instantiation time. This is Python's primary tool for defining interfaces.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · abstract.py</div>
+      <Code code={abc} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="two-col">
+      <div class="cmp-card">
+        <h4>ABC <span class="tag tag-blue">nominal typing</span></h4>
+        <ul style="font-size:0.85rem;color:var(--text-muted);padding-left:1.2rem;margin:0;">
+          <li>Subclass must explicitly inherit</li>
+          <li>Enforced at class creation</li>
+          <li>Can have shared implementation</li>
+          <li>Use when: shared base logic exists</li>
+        </ul>
+      </div>
+      <div class="cmp-card">
+        <h4>Protocol <span class="tag tag-purple">structural typing</span></h4>
+        <ul style="font-size:0.85rem;color:var(--text-muted);padding-left:1.2rem;margin:0;">
+          <li>No inheritance needed (duck typing)</li>
+          <li>Static analysis only (mypy)</li>
+          <li>Works with third-party classes</li>
+          <li>Use when: you don't own the class</li>
+        </ul>
+      </div>
+    </div>
+
+    <h2 class="section-title">🔧 functools Mastery</h2>
+    <p>The <code>functools</code> module is underused by most Python developers. In LLM applications, <code>lru_cache</code> for embeddings and <code>partial</code> for API client configuration are everyday tools.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · functools_examples.py</div>
+      <Code code={functools_} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Production Pattern</div>
+        <p><code>@functools.wraps</code> is critical when building decorators for FastAPI routes. FastAPI uses the function's <code>__name__</code> and <code>__annotations__</code> to generate OpenAPI docs. Without <code>@wraps</code>, every decorated route gets the same name ("wrapper") and the Swagger UI breaks.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">⚡ Common Interview Traps</h2>
+    <p>These come up in Python interviews constantly. Know them cold.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · traps.py</div>
+      <Code code={traps} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">Quick Reference — Gotcha Cheatsheet</h3>
+    <table class="data-table">
+      <thead>
+        <tr><th>Gotcha</th><th>Bad Code</th><th>Fix</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Mutable default</td>
+          <td><code>def f(x=[])</code></td>
+          <td><code>def f(x=None)</code> + assign inside</td>
+        </tr>
+        <tr>
+          <td>Late closure</td>
+          <td><code>lambda: i</code> in loop</td>
+          <td><code>lambda i=i: i</code></td>
+        </tr>
+        <tr>
+          <td>Matrix init</td>
+          <td><code>[[0]*3]*3</code></td>
+          <td><code>[[0]*3 for _ in range(3)]</code></td>
+        </tr>
+        <tr>
+          <td>Identity check</td>
+          <td><code>if x == None</code></td>
+          <td><code>if x is None</code></td>
+        </tr>
+        <tr>
+          <td>Shallow copy</td>
+          <td><code>copy.copy(nested)</code></td>
+          <td><code>copy.deepcopy(nested)</code></td>
+        </tr>
+        <tr>
+          <td>Missing wraps</td>
+          <td>Decorator without <code>@wraps</code></td>
+          <td>Add <code>@functools.wraps(func)</code></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>When asked about Python memory management, mention: reference counting (CPython's primary GC), the cycle detector (for circular references), and how <code>__del__</code> timing is only guaranteed when refcount hits 0. This shows you understand the implementation, not just the language.</p>
+      </div>
+    </div>
+
+  </div>
+</BookLayout>

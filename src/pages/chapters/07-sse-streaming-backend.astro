@@ -1,0 +1,411 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const sseFormat = `# SSE Wire Format — what the browser actually receives
+#
+# HTTP/1.1 200 OK
+# Content-Type: text/event-stream
+# Cache-Control: no-cache
+# X-Accel-Buffering: no        ← disables nginx buffering
+# Connection: keep-alive
+#
+# Each "event" is separated by a blank line (\\n\\n)
+#
+# ── Unnamed event (triggers onmessage) ─────────────────────────────
+# data: {"type": "start", "id": "abc"}\\n\\n
+#
+# ── Named event (triggers addEventListener("token", ...)) ──────────
+# event: token\\n
+# data: Hello\\n\\n
+#
+# ── Event with ID (browser sends Last-Event-ID on reconnect) ───────
+# id: 42\\n
+# event: token\\n
+# data:  world\\n\\n
+#
+# ── Retry hint (browser waits 3s before reconnecting) ──────────────
+# retry: 3000\\n\\n
+#
+# ── Heartbeat comment (keeps connection alive, ignored by client) ───
+# : ping\\n\\n
+
+def format_sse(
+    data: str,
+    event: str | None = None,
+    id: str | None = None,
+    retry: int | None = None,
+) -> str:
+    """Build a properly formatted SSE event string."""
+    parts = []
+    if retry is not None:
+        parts.append(f"retry: {retry}")
+    if id is not None:
+        parts.append(f"id: {id}")
+    if event is not None:
+        parts.append(f"event: {event}")
+    # data may have newlines — each line needs its own "data: " prefix
+    for line in data.splitlines():
+        parts.append(f"data: {line}")
+    return "\\n".join(parts) + "\\n\\n"  # Double newline = event terminator`;
+
+const streamingEndpoint = `import asyncio
+import json
+import uuid
+from typing import AsyncGenerator
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
+
+async def llm_sse_generator(
+    request: Request,
+    messages: list[dict],
+    user_id: int,
+    chat_service: ChatService,
+) -> AsyncGenerator[str, None]:
+    """
+    Streams LLM tokens as SSE events.
+    Yields: start → token... → done (or error)
+    """
+    stream_id = str(uuid.uuid4())[:8]
+
+    # ── Start event ──────────────────────────────────────────────────
+    yield format_sse(
+        data=json.dumps({"type": "start", "stream_id": stream_id}),
+    )
+
+    accumulated = []
+    event_index = 0
+    input_tokens = 0
+    output_tokens = 0
+
+    try:
+        async for chunk in chat_service.stream(messages):
+            # Abort if client disconnected (saves cost!)
+            if await request.is_disconnected():
+                return
+
+            accumulated.append(chunk.text)
+            output_tokens += 1
+
+            # ── Token event ──────────────────────────────────────────
+            yield format_sse(
+                data=json.dumps({"text": chunk.text}),
+                event="token",
+                id=str(event_index),
+            )
+            event_index += 1
+
+            # Track input tokens from first chunk
+            if hasattr(chunk, "usage") and chunk.usage:
+                input_tokens = chunk.usage.input_tokens
+
+    except asyncio.CancelledError:
+        # Client disconnected mid-stream
+        return
+
+    except Exception as e:
+        # ── Error event ──────────────────────────────────────────────
+        yield format_sse(
+            data=json.dumps({"type": "error", "message": str(e)}),
+            event="error",
+        )
+        return
+
+    full_response = "".join(accumulated)
+
+    # Save to DB without blocking the stream
+    asyncio.create_task(
+        chat_service.save_message(user_id, messages, full_response, input_tokens)
+    )
+
+    # ── Done event ───────────────────────────────────────────────────
+    yield format_sse(
+        data=json.dumps({
+            "type": "done",
+            "stream_id": stream_id,
+            "usage": {"input": input_tokens, "output": len(accumulated)},
+        }),
+    )
+
+@router.post("/stream")
+async def stream_chat(
+    request: Request,
+    body: ChatRequest,
+    current_user: User = Depends(get_current_active_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> StreamingResponse:
+    messages = build_messages(current_user, body)
+
+    return StreamingResponse(
+        llm_sse_generator(request, messages, current_user.id, chat_service),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",   # Critical for nginx
+            "Connection": "keep-alive",
+        },
+    )`;
+
+const heartbeat = `import asyncio
+from typing import AsyncGenerator
+
+async def sse_with_heartbeat(
+    generator: AsyncGenerator[str, None],
+    interval: float = 15.0,
+) -> AsyncGenerator[str, None]:
+    """
+    Wraps any SSE generator with periodic heartbeat pings.
+    Prevents proxies (nginx, AWS ALB) from closing idle connections.
+    """
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=100)
+
+    async def producer():
+        try:
+            async for event in generator:
+                await queue.put(event)
+        finally:
+            await queue.put(None)  # Sentinel: generator is done
+
+    async def heartbeat():
+        while True:
+            await asyncio.sleep(interval)
+            await queue.put(": ping\\n\\n")  # SSE comment = ignored by client
+
+    producer_task = asyncio.create_task(producer())
+    heartbeat_task = asyncio.create_task(heartbeat())
+
+    try:
+        while True:
+            item = await queue.get()
+            if item is None:  # Generator finished
+                break
+            yield item
+    finally:
+        producer_task.cancel()
+        heartbeat_task.cancel()
+        await asyncio.gather(producer_task, heartbeat_task, return_exceptions=True)
+
+# Usage in route:
+# return StreamingResponse(
+#     sse_with_heartbeat(llm_sse_generator(...), interval=15),
+#     media_type="text/event-stream",
+# )`;
+
+const resumable = `import asyncio
+import json
+from typing import AsyncGenerator
+
+class ResumableStream:
+    """
+    Tracks events by ID so clients can resume from where they left off
+    after a disconnection (using Last-Event-ID header).
+    """
+
+    def __init__(self, stream_id: str):
+        self.stream_id = stream_id
+        self._events: list[tuple[int, str]] = []  # (id, data)
+
+    def add_event(self, data: str, event_id: int) -> str:
+        self._events.append((event_id, data))
+        return format_sse(data=data, event="token", id=str(event_id))
+
+    def replay_from(self, last_event_id: int) -> list[str]:
+        return [
+            format_sse(data=data, event="token", id=str(eid))
+            for eid, data in self._events
+            if eid > last_event_id
+        ]
+
+@router.post("/stream/resumable")
+async def resumable_stream(
+    request: Request,
+    body: ChatRequest,
+    current_user: User = Depends(get_current_active_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> StreamingResponse:
+    # Read Last-Event-ID header for resume
+    last_event_id = int(request.headers.get("Last-Event-ID", -1))
+
+    async def generator():
+        stream = ResumableStream(stream_id=str(uuid.uuid4()))
+
+        # Replay missed events on reconnect
+        for event in stream.replay_from(last_event_id):
+            yield event
+
+        # Continue streaming
+        event_index = max(last_event_id + 1, 0)
+        async for chunk in chat_service.stream(body.messages):
+            yield stream.add_event(chunk.text, event_index)
+            event_index += 1
+
+    return StreamingResponse(
+        generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )`;
+
+const buffering = `# Common SSE buffering issues and fixes
+
+# ── 1. nginx proxy_buffering ─────────────────────────────────────────
+# Default: nginx buffers entire response before forwarding to client
+# SSE tokens arrive at client in big batches (awful UX)
+#
+# Fix — in nginx config:
+#   proxy_buffering off;
+#   proxy_cache off;
+#
+# Or in FastAPI response headers:
+#   "X-Accel-Buffering": "no"  ← nginx honors this header
+
+# ── 2. AWS ALB idle timeout ──────────────────────────────────────────
+# ALB closes connections idle for >60 seconds by default
+# Fix: increase ALB idle timeout to 3600s + send heartbeats
+
+# ── 3. Python generator buffering ────────────────────────────────────
+# asyncio may buffer small writes — use flush() if writing to file-like
+# In FastAPI StreamingResponse, each yield() is sent immediately (no issue)
+
+# ── 4. Testing with curl ─────────────────────────────────────────────
+# curl -N disables buffering — see tokens arrive in real time:
+# curl -N -H "Authorization: Bearer TOKEN" -X POST \\
+#      -H "Content-Type: application/json" \\
+#      -d '{"message": "Hello"}' \\
+#      http://localhost:8000/api/v1/chat/stream`;
+---
+
+<BookLayout title="SSE & Streaming (Backend)" chapterNum="07" description="SSE protocol internals, FastAPI StreamingResponse with async generators, heartbeat, resumable streams, and buffering gotchas.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 07 · Streaming</div>
+    <h1 class="chapter-title">SSE & Streaming (Backend)</h1>
+    <p class="chapter-description">Server-Sent Events is the backbone of every LLM chat interface. Learn the protocol internals, build a production streaming endpoint, handle disconnections gracefully, and avoid the buffering traps that make streams feel broken.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">📡 SSE Protocol Internals</h2>
+    <p>SSE is a simple text protocol over a single persistent HTTP connection. The server pushes data; the client never sends anything after the initial request. The browser's built-in <code>EventSource</code> API handles reconnection automatically.</p>
+
+    <div class="diagram">
+      <div class="diagram-title">SSE Data Flow</div>
+      <svg viewBox="0 0 700 160" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:700px;display:block;margin:0 auto;">
+        <defs>
+          <marker id="s1" markerWidth="7" markerHeight="6" refX="5" refY="3" orient="auto">
+            <path d="M0,0 L7,3 L0,6 Z" fill="#6366f1"/>
+          </marker>
+          <marker id="s2" markerWidth="7" markerHeight="6" refX="5" refY="3" orient="auto">
+            <path d="M0,0 L7,3 L0,6 Z" fill="#8b5cf6"/>
+          </marker>
+        </defs>
+        <!-- Browser -->
+        <rect x="10" y="55" width="110" height="50" rx="8" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.5"/>
+        <text x="65" y="76" text-anchor="middle" fill="#a5b4fc" font-size="11" font-weight="700">Browser</text>
+        <text x="65" y="92" text-anchor="middle" fill="#64748b" font-size="9">EventSource</text>
+
+        <!-- FastAPI -->
+        <rect x="200" y="55" width="120" height="50" rx="8" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="260" y="76" text-anchor="middle" fill="#6ee7b7" font-size="11" font-weight="700">FastAPI</text>
+        <text x="260" y="92" text-anchor="middle" fill="#64748b" font-size="9">StreamingResponse</text>
+
+        <!-- Anthropic -->
+        <rect x="400" y="55" width="120" height="50" rx="8" fill="#3b1f5e" stroke="#8b5cf6" stroke-width="1.5"/>
+        <text x="460" y="76" text-anchor="middle" fill="#c4b5fd" font-size="11" font-weight="700">Anthropic</text>
+        <text x="460" y="92" text-anchor="middle" fill="#64748b" font-size="9">claude.messages.stream</text>
+
+        <!-- Arrows -->
+        <line x1="120" y1="73" x2="198" y2="73" stroke="#6366f1" stroke-width="1.5" marker-end="url(#s1)"/>
+        <text x="159" y="68" text-anchor="middle" fill="#6366f1" font-size="8">POST /chat/stream</text>
+
+        <line x1="320" y1="73" x2="398" y2="73" stroke="#8b5cf6" stroke-width="1.5" marker-end="url(#s2)"/>
+        <text x="359" y="68" text-anchor="middle" fill="#8b5cf6" font-size="8">await stream()</text>
+
+        <!-- Return arrows (below) -->
+        <line x1="398" y1="97" x2="322" y2="97" stroke="#8b5cf6" stroke-width="1.5" marker-end="url(#s2)" marker-start="url(#s2)"/>
+        <text x="360" y="112" text-anchor="middle" fill="#8b5cf6" font-size="8">token chunks</text>
+
+        <line x1="198" y1="97" x2="122" y2="97" stroke="#6366f1" stroke-width="1.5" marker-end="url(#s1)"/>
+        <text x="160" y="112" text-anchor="middle" fill="#6366f1" font-size="8">event: token\ndata: Hello</text>
+
+        <!-- Labels -->
+        <text x="260" y="130" text-anchor="middle" fill="#64748b" font-size="8">yield format_sse(chunk)</text>
+        <text x="460" y="130" text-anchor="middle" fill="#64748b" font-size="8">async for chunk in stream</text>
+      </svg>
+    </div>
+
+    <div class="code-wrap">
+      <div class="code-label">text · SSE wire format + Python helper</div>
+      <Code code={sseFormat} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🚀 Production Streaming Endpoint</h2>
+    <p>A complete, production-ready streaming endpoint handles: client disconnection detection, error events, background save, and proper SSE formatting.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/routers/chat.py</div>
+      <Code code={streamingEndpoint} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Production Pattern: Check Disconnection</div>
+        <p><code>await request.is_disconnected()</code> lets you abort the LLM stream if the client left. This is critical for cost control — if you don't check, you pay for tokens nobody reads. Always check disconnection inside the streaming loop.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">💓 Heartbeat & Keep-Alive</h2>
+    <p>Proxies (nginx, AWS ALB, Cloudflare) close idle HTTP connections after 60–300 seconds. If Claude is thinking, the connection dies before the first token. Fix: send SSE comment lines (<code>: ping</code>) every 15 seconds.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/utils/sse.py</div>
+      <Code code={heartbeat} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🔁 Resumable Streams</h2>
+    <p>Networks are unreliable. If the client disconnects mid-stream, <code>EventSource</code> automatically reconnects and sends the <code>Last-Event-ID</code> header. Your server can replay missed events.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/routers/chat.py (resumable)</div>
+      <Code code={resumable} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🔧 Buffering Issues (Critical!)</h2>
+
+    <div class="callout callout-warn">
+      <div class="callout-icon">⚠️</div>
+      <div class="callout-body">
+        <div class="callout-label">Most Common SSE Bug</div>
+        <p>Your SSE works locally but tokens arrive in batches (or not at all) in production. The culprit is almost always nginx <code>proxy_buffering</code> or an AWS ALB. The fix is <code>X-Accel-Buffering: no</code> in your response headers and <code>proxy_buffering off</code> in nginx config.</p>
+      </div>
+    </div>
+
+    <div class="code-wrap">
+      <div class="code-label">python + nginx · buffering fixes</div>
+      <Code code={buffering} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">SSE Quick Reference</h3>
+    <table class="data-table">
+      <thead><tr><th>Scenario</th><th>Solution</th></tr></thead>
+      <tbody>
+        <tr><td>Tokens buffered in production</td><td><code>X-Accel-Buffering: no</code> + nginx <code>proxy_buffering off</code></td></tr>
+        <tr><td>Connection drops after 60s</td><td>Heartbeat every 15s + increase ALB timeout</td></tr>
+        <tr><td>Client disconnects → paying for tokens</td><td><code>await request.is_disconnected()</code> check</td></tr>
+        <tr><td>Network blip loses stream progress</td><td>Track event IDs + replay on <code>Last-Event-ID</code></td></tr>
+        <tr><td>Error in middle of stream</td><td>Send <code>event: error</code> event, then close</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>If asked "how would you implement real-time LLM streaming in FastAPI?", mention: <code>StreamingResponse</code> with <code>async generator</code>, <code>text/event-stream</code> content type, disconnect detection, heartbeat to prevent proxy timeout, and <code>X-Accel-Buffering: no</code>. That answer covers all the production concerns.</p>
+      </div>
+    </div>
+
+  </div>
+</BookLayout>

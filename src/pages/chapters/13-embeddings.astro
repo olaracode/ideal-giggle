@@ -1,0 +1,333 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const whatAreEmbeddings = `# Embeddings convert text into fixed-size vectors of floating-point numbers
+# that capture semantic meaning.
+#
+# "cat" → [0.23, -0.45, 0.78, ...]  (1536 numbers)
+# "dog" → [0.21, -0.42, 0.75, ...]  (similar! animals are close)
+# "car" → [0.89,  0.32, -0.12, ...] (different! vehicle ≠ animal)
+#
+# The distance between vectors = semantic similarity
+
+import numpy as np
+
+# Example: similar sentences → similar vectors (simplified illustration)
+sentence_a = "The cat sat on the mat"
+sentence_b = "A kitten rested on the rug"  # Similar meaning
+sentence_c = "The stock market crashed"    # Different domain
+
+# After embedding:
+# cosine_similarity(embed(a), embed(b)) ≈ 0.92  (very similar)
+# cosine_similarity(embed(a), embed(c)) ≈ 0.12  (very different)`;
+
+const embeddingModels = `# Generating embeddings with different providers
+
+# ── OpenAI (most commonly used) ───────────────────────────────────────
+from openai import AsyncOpenAI
+
+openai_client = AsyncOpenAI()
+
+async def embed_openai(texts: list[str]) -> list[list[float]]:
+    response = await openai_client.embeddings.create(
+        model="text-embedding-3-small",  # 1536 dimensions, cheap
+        # model="text-embedding-3-large", # 3072 dimensions, better quality
+        input=texts,
+    )
+    return [item.embedding for item in response.data]
+
+# ── Anthropic (uses Voyage AI under the hood) ─────────────────────────
+import voyageai
+
+voyage_client = voyageai.AsyncClient()
+
+async def embed_voyage(texts: list[str]) -> list[list[float]]:
+    result = await voyage_client.embed(
+        texts=texts,
+        model="voyage-3",        # General purpose, 1024 dimensions
+        # model="voyage-code-3", # Optimized for code
+    )
+    return result.embeddings
+
+# ── Local model with sentence-transformers ────────────────────────────
+from sentence_transformers import SentenceTransformer
+
+model = SentenceTransformer("all-MiniLM-L6-v2")  # 384 dimensions, fast, local
+
+def embed_local(texts: list[str]) -> list[list[float]]:
+    # SentenceTransformer handles batching internally
+    embeddings = model.encode(texts, normalize_embeddings=True)
+    return embeddings.tolist()
+
+# ── Model Comparison ──────────────────────────────────────────────────
+# Model                    Dims   Speed    Cost      Best for
+# text-embedding-3-small   1536   Fast     $0.02/M   General RAG
+# text-embedding-3-large   3072   Medium   $0.13/M   High-accuracy retrieval
+# voyage-3                 1024   Fast     $0.06/M   General
+# voyage-code-3            1024   Fast     $0.18/M   Code search
+# all-MiniLM-L6-v2         384    Very fast  Free    Privacy, local, lightweight`;
+
+const similarityMetrics = `import numpy as np
+from typing import Union
+
+Vector = list[float] | np.ndarray
+
+def cosine_similarity(a: Vector, b: Vector) -> float:
+    """
+    Cosine similarity: angle between two vectors.
+    Range: -1 (opposite) to 1 (identical), ignores magnitude.
+    Best for: text similarity (magnitude = document length, irrelevant)
+    """
+    a, b = np.array(a), np.array(b)
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+def dot_product(a: Vector, b: Vector) -> float:
+    """
+    Dot product: cosine similarity × magnitudes.
+    Equivalent to cosine when vectors are normalized (||v|| = 1).
+    Best for: when embeddings are normalized (OpenAI always normalizes)
+    Faster than cosine (no sqrt needed).
+    """
+    return float(np.dot(np.array(a), np.array(b)))
+
+def euclidean_distance(a: Vector, b: Vector) -> float:
+    """
+    L2 distance: straight-line distance in high-dimensional space.
+    Range: 0 (identical) to ∞.
+    Best for: images, audio (magnitude matters)
+    Less common for text embeddings.
+    """
+    return float(np.linalg.norm(np.array(a) - np.array(b)))
+
+# ── When to use each ─────────────────────────────────────────────────
+# Cosine similarity: Universal default for text. Most vector DBs use this.
+# Dot product: Use when embeddings are pre-normalized (OpenAI, Voyage).
+#              Same result as cosine but ~20% faster.
+# L2 distance:  Use for image/audio embeddings, or when instructed by model docs.
+
+# ── Example: finding most similar document ────────────────────────────
+def find_top_k(
+    query_vector: list[float],
+    corpus_vectors: list[list[float]],
+    k: int = 5,
+) -> list[tuple[int, float]]:
+    """Returns (index, similarity) pairs for top-k results."""
+    scores = [cosine_similarity(query_vector, v) for v in corpus_vectors]
+    indexed = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
+    return indexed[:k]`;
+
+const embeddingCache = `import hashlib
+import functools
+from typing import Callable
+
+# ── Cache embeddings to avoid redundant API calls ─────────────────────
+# Embedding the same text twice = wasted money + latency
+
+# Simple in-memory cache (development)
+@functools.lru_cache(maxsize=10_000)
+def embed_cached_sync(text: str) -> tuple[float, ...]:
+    """LRU cache for embedding single texts. Uses tuple (hashable)."""
+    vector = embed_sync(text)  # synchronous embedding call
+    return tuple(vector)
+
+# Production: Redis cache with TTL
+import redis.asyncio as redis
+import json
+
+redis_client = redis.Redis.from_url("redis://localhost:6379")
+
+async def embed_with_redis_cache(
+    text: str,
+    model: str = "text-embedding-3-small",
+    ttl: int = 86400,  # 24 hours
+) -> list[float]:
+    cache_key = f"embed:{model}:{hashlib.sha256(text.encode()).hexdigest()}"
+
+    # Check cache
+    cached = await redis_client.get(cache_key)
+    if cached:
+        return json.loads(cached)
+
+    # Cache miss — call API
+    response = await openai_client.embeddings.create(model=model, input=[text])
+    vector = response.data[0].embedding
+
+    # Store with TTL
+    await redis_client.setex(cache_key, ttl, json.dumps(vector))
+    return vector
+
+# ── Batch embedding for efficiency ────────────────────────────────────
+async def embed_batch(
+    texts: list[str],
+    model: str = "text-embedding-3-small",
+    batch_size: int = 100,  # OpenAI max is 2048, but smaller batches = more parallelism
+) -> list[list[float]]:
+    """Embed a large list of texts efficiently."""
+    all_embeddings = []
+
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        response = await openai_client.embeddings.create(
+            model=model,
+            input=batch,
+        )
+        # Preserve order (API returns results in order)
+        batch_embeddings = [item.embedding for item in sorted(response.data, key=lambda x: x.index)]
+        all_embeddings.extend(batch_embeddings)
+
+    return all_embeddings
+
+# ── Normalization ─────────────────────────────────────────────────────
+def normalize(vector: list[float]) -> list[float]:
+    """Normalize to unit length for dot product = cosine similarity."""
+    arr = np.array(vector)
+    norm = np.linalg.norm(arr)
+    return (arr / norm).tolist() if norm > 0 else vector`;
+---
+
+<BookLayout title="Embeddings Deep Dive" chapterNum="13" description="What embeddings are, vector spaces, cosine similarity, embedding models, caching, and batching for production.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 13 · Vectors & RAG</div>
+    <h1 class="chapter-title">Embeddings Deep Dive</h1>
+    <p class="chapter-description">The foundation of all semantic search and RAG systems. Understand what embeddings actually are, how similarity metrics work mathematically, and how to use them efficiently in production.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">🧠 What Are Embeddings?</h2>
+    <p>An embedding is a dense vector of floating-point numbers that represents the <em>semantic meaning</em> of text. Trained neural networks learn to place similar concepts near each other in this high-dimensional space.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · embeddings concept</div>
+      <Code code={whatAreEmbeddings} lang="python" theme="github-dark" />
+    </div>
+
+    <!-- Vector space visualization SVG -->
+    <div class="diagram">
+      <div class="diagram-title">2D Semantic Vector Space (simplified — real embeddings have 1536+ dimensions)</div>
+      <svg viewBox="0 0 600 320" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:600px;display:block;margin:0 auto;">
+        <!-- Background grid -->
+        <defs>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="rgba(255,255,255,0.04)" stroke-width="1"/>
+          </pattern>
+        </defs>
+        <rect x="40" y="20" width="520" height="270" fill="url(#grid)"/>
+
+        <!-- Axes -->
+        <line x1="40" y1="155" x2="560" y2="155" stroke="rgba(255,255,255,0.15)" stroke-width="1.5"/>
+        <line x1="300" y1="20" x2="300" y2="290" stroke="rgba(255,255,255,0.15)" stroke-width="1.5"/>
+        <text x="558" y="152" fill="#64748b" font-size="9">dim₁</text>
+        <text x="305" y="25" fill="#64748b" font-size="9">dim₂</text>
+
+        <!-- Cluster: Animals -->
+        <ellipse cx="150" cy="100" rx="65" ry="50" fill="rgba(16,185,129,0.06)" stroke="rgba(16,185,129,0.2)" stroke-width="1" stroke-dasharray="4"/>
+        <text x="150" y="53" text-anchor="middle" fill="#10b981" font-size="9" font-weight="600">Animals</text>
+
+        <circle cx="130" cy="90" r="5" fill="#10b981"/>
+        <text x="137" y="87" fill="#6ee7b7" font-size="10" font-weight="500">cat</text>
+        <circle cx="155" cy="105" r="5" fill="#10b981"/>
+        <text x="162" y="102" fill="#6ee7b7" font-size="10" font-weight="500">dog</text>
+        <circle cx="135" cy="120" r="5" fill="#10b981"/>
+        <text x="142" y="117" fill="#6ee7b7" font-size="10" font-weight="500">kitten</text>
+        <circle cx="165" cy="80" r="5" fill="#10b981"/>
+        <text x="172" y="77" fill="#6ee7b7" font-size="10" font-weight="500">puppy</text>
+
+        <!-- Cluster: Finance -->
+        <ellipse cx="450" cy="90" rx="65" ry="50" fill="rgba(245,158,11,0.06)" stroke="rgba(245,158,11,0.2)" stroke-width="1" stroke-dasharray="4"/>
+        <text x="450" y="43" text-anchor="middle" fill="#f59e0b" font-size="9" font-weight="600">Finance</text>
+
+        <circle cx="430" cy="80" r="5" fill="#f59e0b"/>
+        <text x="437" y="77" fill="#fcd34d" font-size="10" font-weight="500">stock</text>
+        <circle cx="455" cy="95" r="5" fill="#f59e0b"/>
+        <text x="462" y="92" fill="#fcd34d" font-size="10" font-weight="500">market</text>
+        <circle cx="435" cy="110" r="5" fill="#f59e0b"/>
+        <text x="442" y="107" fill="#fcd34d" font-size="10" font-weight="500">bond</text>
+        <circle cx="465" cy="75" r="5" fill="#f59e0b"/>
+        <text x="472" y="72" fill="#fcd34d" font-size="10" font-weight="500">equity</text>
+
+        <!-- Cluster: Tech -->
+        <ellipse cx="420" cy="230" rx="70" ry="48" fill="rgba(99,102,241,0.06)" stroke="rgba(99,102,241,0.2)" stroke-width="1" stroke-dasharray="4"/>
+        <text x="420" y="193" text-anchor="middle" fill="#6366f1" font-size="9" font-weight="600">Technology</text>
+
+        <circle cx="400" cy="215" r="5" fill="#6366f1"/>
+        <text x="407" y="212" fill="#a5b4fc" font-size="10" font-weight="500">Python</text>
+        <circle cx="430" cy="230" r="5" fill="#6366f1"/>
+        <text x="437" y="227" fill="#a5b4fc" font-size="10" font-weight="500">code</text>
+        <circle cx="405" cy="245" r="5" fill="#6366f1"/>
+        <text x="412" y="242" fill="#a5b4fc" font-size="10" font-weight="500">API</text>
+        <circle cx="450" cy="218" r="5" fill="#6366f1"/>
+        <text x="457" y="215" fill="#a5b4fc" font-size="10" font-weight="500">server</text>
+
+        <!-- Query vector + similarity arrow -->
+        <circle cx="145" cy="200" r="7" fill="#ef4444" stroke="#fca5a5" stroke-width="2"/>
+        <text x="155" y="198" fill="#fca5a5" font-size="10" font-weight="700">query</text>
+        <text x="155" y="212" fill="#64748b" font-size="8">"small feline"</text>
+
+        <!-- Arrow to nearest cluster -->
+        <line x1="152" y1="196" x2="142" y2="130" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="5" marker-end="url(#arr)"/>
+        <defs>
+          <marker id="arr" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto">
+            <path d="M0,0 L6,3 L0,6 Z" fill="#ef4444"/>
+          </marker>
+        </defs>
+        <text x="100" y="175" fill="#ef4444" font-size="9">cosine sim ≈ 0.91</text>
+      </svg>
+    </div>
+
+    <h2 class="section-title">📏 Similarity Metrics</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · cosine, dot product, euclidean</div>
+      <Code code={similarityMetrics} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="two-col">
+      <div class="cmp-card">
+        <h4>Cosine Similarity <span class="tag tag-green">Default for text</span></h4>
+        <p style="font-size:0.82rem;color:var(--text-muted);">Measures the angle between vectors. Ignores magnitude (document length). Range: -1 to +1. Use for all text similarity.</p>
+      </div>
+      <div class="cmp-card">
+        <h4>Dot Product <span class="tag tag-blue">Fastest</span></h4>
+        <p style="font-size:0.82rem;color:var(--text-muted);">Equal to cosine when vectors are normalized (unit length). OpenAI embeddings are pre-normalized — use dot product for speed.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🤖 Embedding Models</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · embedding providers</div>
+      <Code code={embeddingModels} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">⚡ Caching & Batching</h2>
+    <p>Embedding the same text multiple times wastes money and adds latency. Cache aggressively — embeddings are deterministic for a given model.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · caching + batch embedding</div>
+      <Code code={embeddingCache} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>If asked "what are embeddings?": "Embeddings are dense vector representations of text produced by a neural network. They map semantically similar content to nearby points in high-dimensional space, enabling similarity search. We use cosine similarity to measure how close two embeddings are — values near 1 mean very similar meaning, near 0 means unrelated."</p>
+      </div>
+    </div>
+
+    <h3 class="sub-title">Embedding Model Comparison</h3>
+    <table class="data-table">
+      <thead><tr><th>Model</th><th>Dimensions</th><th>Cost/M tokens</th><th>Best for</th></tr></thead>
+      <tbody>
+        <tr><td>text-embedding-3-small</td><td>1536</td><td>$0.02</td><td>General RAG, cost-sensitive</td></tr>
+        <tr><td>text-embedding-3-large</td><td>3072</td><td>$0.13</td><td>High-accuracy retrieval</td></tr>
+        <tr><td>voyage-3</td><td>1024</td><td>$0.06</td><td>General, Claude ecosystem</td></tr>
+        <tr><td>voyage-code-3</td><td>1024</td><td>$0.18</td><td>Code search, code RAG</td></tr>
+        <tr><td>all-MiniLM-L6-v2</td><td>384</td><td>Free (local)</td><td>Privacy, offline, fast</td></tr>
+      </tbody>
+    </table>
+
+  </div>
+</BookLayout>

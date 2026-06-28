@@ -1,0 +1,527 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const dbSetup = `# app/db/session.py
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    AsyncEngine,
+    create_async_engine,
+    async_sessionmaker,
+)
+from app.core.config import settings
+
+engine: AsyncEngine = create_async_engine(
+    settings.database_url,           # postgresql+asyncpg://user:pass@host/db
+    echo=settings.debug,             # Log SQL in development
+    pool_size=10,                    # Connections to keep open
+    max_overflow=20,                 # Extra connections under load
+    pool_pre_ping=True,              # Test connection before using (avoids stale conn errors)
+    pool_recycle=3600,               # Recycle connections after 1 hour
+)
+
+# Session factory — reuse this everywhere
+AsyncSessionLocal = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,          # Don't expire objects after commit (important for async!)
+    autocommit=False,
+    autoflush=False,
+)
+
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    """FastAPI dependency: yields a database session per request."""
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise`;
+
+const baseModel = `# app/db/base.py
+from datetime import datetime, timezone
+from sqlalchemy import func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+class Base(DeclarativeBase):
+    pass
+
+class TimestampMixin:
+    """Add created_at / updated_at to any model."""
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(),
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(),
+        onupdate=func.now(),
+        default=lambda: datetime.now(timezone.utc),
+    )`;
+
+const models = `# app/models/user.py
+from __future__ import annotations
+from typing import TYPE_CHECKING
+from sqlalchemy import String, Text, Boolean, Enum as SAEnum
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.db.base import Base, TimestampMixin
+from app.core.enums import UserRole
+
+if TYPE_CHECKING:
+    from app.models.message import Message
+
+class User(Base, TimestampMixin):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    hashed_password: Mapped[str] = mapped_column(String(255))
+    full_name: Mapped[str] = mapped_column(String(100))
+    role: Mapped[UserRole] = mapped_column(SAEnum(UserRole), default=UserRole.USER)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    # Relationship — lazy="selectin" is required for async (no lazy loading!)
+    messages: Mapped[list[Message]] = relationship(
+        "Message",
+        back_populates="user",
+        lazy="selectin",
+        cascade="all, delete-orphan",
+    )
+
+    def __repr__(self) -> str:
+        return f"<User id={self.id} email={self.email!r}>"
+
+# app/models/message.py
+from sqlalchemy import ForeignKey, Text, String
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.db.base import Base, TimestampMixin
+
+class Message(Base, TimestampMixin):
+    __tablename__ = "messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    role: Mapped[str] = mapped_column(String(20))   # "user" | "assistant"
+    content: Mapped[str] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(String(100))
+    input_tokens: Mapped[int | None] = mapped_column()
+    output_tokens: Mapped[int | None] = mapped_column()
+
+    user: Mapped[User] = relationship("User", back_populates="messages", lazy="select")`;
+
+const repository = `# app/repositories/base.py
+from typing import Any, Generic, Sequence, Type, TypeVar
+from sqlalchemy import select, func
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.db.base import Base
+
+ModelT = TypeVar("ModelT", bound=Base)
+
+class BaseRepository(Generic[ModelT]):
+    """Generic CRUD repository — subclass and specify the model."""
+
+    def __init__(self, model: Type[ModelT], session: AsyncSession) -> None:
+        self._model = model
+        self._session = session
+
+    async def get(self, id: int) -> ModelT | None:
+        return await self._session.get(self._model, id)
+
+    async def get_or_raise(self, id: int) -> ModelT:
+        obj = await self.get(id)
+        if obj is None:
+            raise ValueError(f"{self._model.__name__} with id={id} not found")
+        return obj
+
+    async def get_all(
+        self,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> Sequence[ModelT]:
+        result = await self._session.execute(
+            select(self._model).offset(offset).limit(limit)
+        )
+        return result.scalars().all()
+
+    async def count(self) -> int:
+        result = await self._session.execute(
+            select(func.count()).select_from(self._model)
+        )
+        return result.scalar_one()
+
+    async def create(self, **kwargs: Any) -> ModelT:
+        obj = self._model(**kwargs)
+        self._session.add(obj)
+        await self._session.flush()   # Get ID without committing
+        await self._session.refresh(obj)
+        return obj
+
+    async def update(self, obj: ModelT, **kwargs: Any) -> ModelT:
+        for key, value in kwargs.items():
+            setattr(obj, key, value)
+        await self._session.flush()
+        await self._session.refresh(obj)
+        return obj
+
+    async def delete(self, obj: ModelT) -> None:
+        await self._session.delete(obj)
+        await self._session.flush()
+
+# app/repositories/user.py
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.models.user import User
+from app.repositories.base import BaseRepository
+
+class UserRepository(BaseRepository[User]):
+    def __init__(self, session: AsyncSession) -> None:
+        super().__init__(User, session)
+
+    async def get_by_email(self, email: str) -> User | None:
+        result = await self._session.execute(
+            select(User).where(User.email == email)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_active_users(self, *, offset: int = 0, limit: int = 50) -> list[User]:
+        result = await self._session.execute(
+            select(User)
+            .where(User.is_active == True)
+            .order_by(User.created_at.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return list(result.scalars().all())
+
+# Inject via Depends
+def get_user_repository(db: AsyncSession = Depends(get_db)) -> UserRepository:
+    return UserRepository(db)`;
+
+const alembic = `# After running: alembic init alembic
+
+# alembic/env.py  — key section for async support
+from logging.config import fileConfig
+from sqlalchemy import pool
+from sqlalchemy.ext.asyncio import async_engine_from_config
+from alembic import context
+from app.db.base import Base
+from app.models import user, message  # Import all models so Alembic sees them
+
+config = context.config
+fileConfig(config.config_file_name)
+target_metadata = Base.metadata
+
+def run_migrations_online() -> None:
+    connectable = async_engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,   # No pooling in migration scripts
+    )
+
+    import asyncio
+    async def do_run():
+        async with connectable.connect() as connection:
+            await connection.run_sync(do_run_migrations)
+        await connectable.dispose()
+
+    asyncio.run(do_run())
+
+def do_run_migrations(connection):
+    context.configure(connection=connection, target_metadata=target_metadata)
+    with context.begin_transaction():
+        context.run_migrations()
+
+run_migrations_online()
+
+# ── Common alembic commands ──────────────────────────────────────────
+# Generate migration from model changes:
+#   alembic revision --autogenerate -m "add users table"
+#
+# Apply all pending migrations:
+#   alembic upgrade head
+#
+# Rollback one step:
+#   alembic downgrade -1
+#
+# Show current state:
+#   alembic current
+#
+# Show history:
+#   alembic history --verbose`;
+
+const querying = `# app/repositories/message.py — Advanced querying patterns
+from datetime import datetime
+from sqlalchemy import select, func, and_, desc
+from sqlalchemy.orm import selectinload
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.models.message import Message
+from app.models.user import User
+
+class MessageRepository(BaseRepository[Message]):
+
+    async def get_conversation(
+        self,
+        user_id: int,
+        limit: int = 50,
+        before_id: int | None = None,
+    ) -> list[Message]:
+        """Cursor-based pagination for chat history."""
+        stmt = (
+            select(Message)
+            .where(Message.user_id == user_id)
+            .order_by(desc(Message.created_at))
+            .limit(limit)
+        )
+        if before_id is not None:
+            stmt = stmt.where(Message.id < before_id)
+
+        result = await self._session.execute(stmt)
+        return list(reversed(result.scalars().all()))  # Chronological order
+
+    async def get_token_usage_stats(self, user_id: int) -> dict:
+        """Aggregate queries with SQLAlchemy 2.0 style."""
+        result = await self._session.execute(
+            select(
+                func.count(Message.id).label("total_messages"),
+                func.sum(Message.input_tokens).label("total_input_tokens"),
+                func.sum(Message.output_tokens).label("total_output_tokens"),
+                func.avg(Message.output_tokens).label("avg_output_tokens"),
+            ).where(
+                and_(
+                    Message.user_id == user_id,
+                    Message.role == "assistant",
+                )
+            )
+        )
+        row = result.one()
+        return {
+            "total_messages": row.total_messages or 0,
+            "total_input_tokens": row.total_input_tokens or 0,
+            "total_output_tokens": row.total_output_tokens or 0,
+            "avg_output_tokens": float(row.avg_output_tokens or 0),
+        }
+
+    async def get_users_with_messages(self) -> list[User]:
+        """Eager loading to avoid N+1 queries."""
+        result = await self._session.execute(
+            select(User)
+            .options(selectinload(User.messages))  # Load in one extra query, not N
+            .where(User.is_active == True)
+        )
+        return list(result.scalars().unique().all())
+
+# Transaction example
+async def transfer_messages(
+    session: AsyncSession,
+    from_user_id: int,
+    to_user_id: int,
+    message_ids: list[int],
+) -> None:
+    """Atomic operation — all or nothing."""
+    async with session.begin():  # Nested transaction (savepoint)
+        result = await session.execute(
+            select(Message).where(
+                and_(
+                    Message.id.in_(message_ids),
+                    Message.user_id == from_user_id,
+                )
+            )
+        )
+        messages = result.scalars().all()
+
+        if len(messages) != len(message_ids):
+            raise ValueError("Some messages not found or don't belong to user")
+
+        for msg in messages:
+            msg.user_id = to_user_id
+        # session.begin() commits on exit, rolls back on exception`;
+---
+
+<BookLayout title="FastAPI — Database with Async SQLAlchemy" chapterNum="04" description="Async SQLAlchemy, Alembic migrations, repository pattern, and production-grade database patterns for FastAPI.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 04 · FastAPI</div>
+    <h1 class="chapter-title">FastAPI — Database</h1>
+    <p class="chapter-description">Build a production-grade async database layer: SQLAlchemy 2.0 with Mapped types, Alembic migrations, and a clean repository pattern that keeps your routes thin.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">🔌 Why Async SQLAlchemy?</h2>
+    <p>FastAPI is async-first. If your database calls are synchronous (<code>Session.execute()</code>), they <strong>block the entire event loop</strong> — no other requests can be served while you wait for a query. <code>AsyncSession</code> uses <code>asyncpg</code> under the hood to await database I/O without blocking.</p>
+
+    <div class="two-col">
+      <div class="cmp-card">
+        <h4>❌ Blocking (Don't do this)</h4>
+        <pre style="font-size:0.78rem;margin:0;"><code>from sqlalchemy.orm import Session
+
+@app.get("/users/&#123;id&#125;")
+def get_user(id: int, db: Session = Depends(get_db)):
+    # BLOCKS event loop — kills concurrency
+    return db.get(User, id)</code></pre>
+      </div>
+      <div class="cmp-card">
+        <h4>✅ Async (Correct)</h4>
+        <pre style="font-size:0.78rem;margin:0;"><code>from sqlalchemy.ext.asyncio import AsyncSession
+
+@app.get("/users/&#123;id&#125;")
+async def get_user(id: int, db: AsyncSession = Depends(get_db)):
+    # Awaits DB I/O, event loop stays free
+    return await db.get(User, id)</code></pre>
+      </div>
+    </div>
+
+    <h2 class="section-title">⚙️ Database Setup</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/db/session.py</div>
+      <Code code={dbSetup} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-warn">
+      <div class="callout-icon">⚠️</div>
+      <div class="callout-body">
+        <div class="callout-label">Critical: expire_on_commit=False</div>
+        <p>With the default <code>expire_on_commit=True</code>, all attributes are invalidated after <code>commit()</code>. In async code, accessing them would trigger a lazy load — which fails in async context. Always use <code>expire_on_commit=False</code> with async sessions.</p>
+      </div>
+    </div>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/db/base.py</div>
+      <Code code={baseModel} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🗄️ SQLAlchemy 2.0 Models</h2>
+    <p>SQLAlchemy 2.0 introduced <code>Mapped[T]</code> annotations — Python-native type hints that replace the old <code>Column()</code> syntax. Your IDE understands them, mypy checks them.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/models/</div>
+      <Code code={models} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-warn">
+      <div class="callout-icon">⚠️</div>
+      <div class="callout-body">
+        <div class="callout-label">Async + Relationships = selectin only</div>
+        <p>SQLAlchemy's default lazy loading (<code>lazy="select"</code>) triggers a synchronous DB call when you access a relationship. In async code, this raises <code>MissingGreenlet</code>. Always use <code>lazy="selectin"</code> or load relationships explicitly with <code>selectinload()</code>/<code>joinedload()</code>.</p>
+      </div>
+    </div>
+
+    <!-- Architecture diagram -->
+    <div class="diagram">
+      <div class="diagram-title">Layer Architecture</div>
+      <svg viewBox="0 0 700 180" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:700px;display:block;margin:0 auto;">
+        <defs>
+          <marker id="arr" markerWidth="8" markerHeight="8" refX="4" refY="4" orient="auto">
+            <path d="M1,1 L7,4 L1,7 Z" fill="#6366f1"/>
+          </marker>
+        </defs>
+        <!-- Boxes -->
+        <rect x="10" y="60" width="120" height="50" rx="8" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.5"/>
+        <text x="70" y="80" text-anchor="middle" fill="#a5b4fc" font-size="11" font-weight="600">Route Handler</text>
+        <text x="70" y="96" text-anchor="middle" fill="#64748b" font-size="9">@router.get()</text>
+
+        <rect x="165" y="60" width="120" height="50" rx="8" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="225" y="80" text-anchor="middle" fill="#6ee7b7" font-size="11" font-weight="600">Service Layer</text>
+        <text x="225" y="96" text-anchor="middle" fill="#64748b" font-size="9">business logic</text>
+
+        <rect x="320" y="60" width="120" height="50" rx="8" fill="#1e3a5f" stroke="#3b82f6" stroke-width="1.5"/>
+        <text x="380" y="80" text-anchor="middle" fill="#93c5fd" font-size="11" font-weight="600">Repository</text>
+        <text x="380" y="96" text-anchor="middle" fill="#64748b" font-size="9">UserRepository</text>
+
+        <rect x="475" y="60" width="120" height="50" rx="8" fill="#3b1f5e" stroke="#8b5cf6" stroke-width="1.5"/>
+        <text x="535" y="80" text-anchor="middle" fill="#c4b5fd" font-size="11" font-weight="600">AsyncSession</text>
+        <text x="535" y="96" text-anchor="middle" fill="#64748b" font-size="9">SQLAlchemy</text>
+
+        <rect x="630" y="60" width="60" height="50" rx="8" fill="#1f2937" stroke="#6b7280" stroke-width="1.5"/>
+        <text x="660" y="82" text-anchor="middle" fill="#9ca3af" font-size="10" font-weight="600">Postgres</text>
+        <text x="660" y="96" text-anchor="middle" fill="#64748b" font-size="9">asyncpg</text>
+
+        <!-- Arrows -->
+        <line x1="130" y1="85" x2="163" y2="85" stroke="#6366f1" stroke-width="1.5" marker-end="url(#arr)"/>
+        <line x1="285" y1="85" x2="318" y2="85" stroke="#10b981" stroke-width="1.5" marker-end="url(#arr)"/>
+        <line x1="440" y1="85" x2="473" y2="85" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arr)"/>
+        <line x1="595" y1="85" x2="628" y2="85" stroke="#8b5cf6" stroke-width="1.5" marker-end="url(#arr)"/>
+
+        <!-- Depends labels -->
+        <text x="148" y="75" text-anchor="middle" fill="#6366f1" font-size="8">Depends</text>
+        <text x="303" y="75" text-anchor="middle" fill="#10b981" font-size="8">Depends</text>
+        <text x="458" y="75" text-anchor="middle" fill="#3b82f6" font-size="8">Depends</text>
+        <text x="613" y="75" text-anchor="middle" fill="#8b5cf6" font-size="8">await</text>
+      </svg>
+    </div>
+
+    <h2 class="section-title">📦 Repository Pattern</h2>
+    <p>Routes should not talk to SQLAlchemy directly. The repository pattern encapsulates all data access in one place — making it easy to test (mock the repository) and swap databases (swap the implementation).</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/repositories/</div>
+      <Code code={repository} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Production Pattern</div>
+        <p>Use <code>await session.flush()</code> to get generated IDs and validate constraints without committing. The actual commit happens when the dependency yields back to FastAPI (after the route returns). This gives you the ID for relationships while keeping the transaction open.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🔄 Alembic Migrations</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · alembic/env.py + CLI commands</div>
+      <Code code={alembic} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>If asked about safe schema migrations: always add columns as <code>nullable=True</code> first, backfill data, then add the NOT NULL constraint in a separate migration. This avoids locking the table while it fills defaults.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🔍 Advanced Querying</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/repositories/message.py</div>
+      <Code code={querying} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">SQLAlchemy 2.0 vs 1.x Syntax</h3>
+    <table class="data-table">
+      <thead><tr><th>Operation</th><th>Old Style (1.x)</th><th>New Style (2.0)</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>Select</td>
+          <td><code>session.query(User).all()</code></td>
+          <td><code>session.execute(select(User)).scalars().all()</code></td>
+        </tr>
+        <tr>
+          <td>Filter</td>
+          <td><code>.filter(User.id == 1)</code></td>
+          <td><code>.where(User.id == 1)</code></td>
+        </tr>
+        <tr>
+          <td>First</td>
+          <td><code>.first()</code></td>
+          <td><code>result.scalar_one_or_none()</code></td>
+        </tr>
+        <tr>
+          <td>Get by PK</td>
+          <td><code>session.query(User).get(1)</code></td>
+          <td><code>await session.get(User, 1)</code></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>If asked about N+1 queries: "When you load a list of users and access <code>user.messages</code> for each, that's N extra queries. Fix with <code>selectinload(User.messages)</code> which runs one extra <code>WHERE user_id IN (...)</code> query instead of N."</p>
+      </div>
+    </div>
+
+  </div>
+</BookLayout>

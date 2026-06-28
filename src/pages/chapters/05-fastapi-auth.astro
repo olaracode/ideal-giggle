@@ -1,0 +1,420 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const pydanticV2 = `from __future__ import annotations
+from datetime import datetime
+from typing import Annotated, Literal
+from pydantic import (
+    BaseModel, Field, field_validator, model_validator,
+    EmailStr, ConfigDict,
+)
+import re
+
+# ── Request schemas ──────────────────────────────────────────────────
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(
+        str_strip_whitespace=True,   # Trim whitespace automatically
+        str_to_lower=False,          # Don't force lowercase
+        json_schema_extra={           # Shown in Swagger UI
+            "example": {
+                "email": "user@example.com",
+                "password": "SecureP@ss1",
+                "full_name": "Jane Doe",
+            }
+        },
+    )
+
+    email: EmailStr
+    password: Annotated[str, Field(min_length=8, max_length=128)]
+    full_name: Annotated[str, Field(min_length=2, max_length=100)]
+    role: Literal["user", "admin"] = "user"
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_strength(cls, v: str) -> str:
+        errors = []
+        if not re.search(r"[A-Z]", v): errors.append("uppercase letter")
+        if not re.search(r"[a-z]", v): errors.append("lowercase letter")
+        if not re.search(r"\\d", v):    errors.append("digit")
+        if not re.search(r"[^\\w]", v): errors.append("special character")
+        if errors:
+            raise ValueError(f"Password must contain: {', '.join(errors)}")
+        return v
+
+    @model_validator(mode="after")
+    def validate_admin_requires_special_email(self) -> RegisterRequest:
+        # Cross-field validation example
+        if self.role == "admin" and not self.email.endswith("@company.com"):
+            raise ValueError("Admin accounts require a company email")
+        return self
+
+# ── Response schemas (exclude sensitive fields) ───────────────────────
+class UserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)  # Read from ORM objects
+
+    id: int
+    email: str
+    full_name: str
+    role: str
+    is_active: bool
+    created_at: datetime
+
+# ── PATCH schema — only update provided fields ──────────────────────
+class UpdateUserRequest(BaseModel):
+    full_name: str | None = None
+    email: EmailStr | None = None
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+async def update_user(
+    user_id: int,
+    data: UpdateUserRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    update_dict = data.model_dump(exclude_unset=True)  # Only provided fields!
+    # e.g. if only full_name was sent: {"full_name": "New Name"}
+    await user_repo.update(user_id, **update_dict)`;
+
+const passwordHashing = `from passlib.context import CryptContext
+import time
+
+pwd_context = CryptContext(
+    schemes=["bcrypt"],
+    deprecated="auto",
+    bcrypt__rounds=12,  # Work factor: 2^12 iterations (~250ms on modern hardware)
+)
+
+def get_password_hash(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+# Timing attack protection — verification takes constant time regardless
+# of whether the password is correct (bcrypt's constant-time comparison)
+
+# Why bcrypt and not SHA-256?
+# SHA-256("password") → 0.001ms → attackable with GPU brute-force
+# bcrypt("password")  → 250ms   → 250,000× slower to crack
+# Plus: bcrypt includes a salt automatically (prevents rainbow tables)`;
+
+const jwt = `from datetime import datetime, timedelta, timezone
+from typing import Any
+import jwt  # pip install PyJWT
+from jwt.exceptions import InvalidTokenError, ExpiredSignatureError
+from app.core.config import settings
+
+ALGORITHM = "HS256"
+TOKEN_TYPE_ACCESS = "access"
+TOKEN_TYPE_REFRESH = "refresh"
+
+def create_token(
+    subject: str | int,
+    token_type: str,
+    expires_delta: timedelta,
+    extra_claims: dict[str, Any] | None = None,
+) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(subject),      # Subject (user ID)
+        "type": token_type,        # "access" or "refresh"
+        "iat": now,               # Issued at
+        "exp": now + expires_delta, # Expiration
+        "jti": secrets.token_hex(16),  # JWT ID — unique per token (for revocation)
+        **(extra_claims or {}),
+    }
+    return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
+
+def create_access_token(user_id: int) -> str:
+    return create_token(
+        subject=user_id,
+        token_type=TOKEN_TYPE_ACCESS,
+        expires_delta=timedelta(minutes=settings.access_token_expire_minutes),
+    )
+
+def create_refresh_token(user_id: int) -> str:
+    return create_token(
+        subject=user_id,
+        token_type=TOKEN_TYPE_REFRESH,
+        expires_delta=timedelta(days=settings.refresh_token_expire_days),
+    )
+
+def decode_token(token: str, expected_type: str) -> dict[str, Any]:
+    try:
+        payload = jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
+    except ExpiredSignatureError:
+        raise HTTPException(401, "Token has expired")
+    except InvalidTokenError:
+        raise HTTPException(401, "Invalid token")
+
+    if payload.get("type") != expected_type:
+        raise HTTPException(401, f"Expected {expected_type} token")
+
+    return payload`;
+
+const authEndpoints = `from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from sqlalchemy.ext.asyncio import AsyncSession
+
+router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/token")
+
+@router.post("/token", response_model=TokenResponse)
+async def login(
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
+    # OAuth2PasswordRequestForm provides username + password fields
+    user = await user_repo.get_by_email(form_data.username)
+    if not user or not verify_password(form_data.password, user.hashed_password):
+        # Same error for both cases — don't reveal which is wrong!
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not user.is_active:
+        raise HTTPException(403, "Account is disabled")
+
+    access_token = create_access_token(user.id)
+    refresh_token = create_refresh_token(user.id)
+
+    # Store refresh token hash in DB for revocation
+    await token_repo.store_refresh_token(
+        user_id=user.id,
+        token_hash=hashlib.sha256(refresh_token.encode()).hexdigest(),
+        expires_at=datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days),
+    )
+
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+        expires_in=settings.access_token_expire_minutes * 60,
+    )
+
+@router.post("/refresh", response_model=TokenResponse)
+async def refresh_tokens(
+    refresh_token: str = Body(..., embed=True),
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
+    payload = decode_token(refresh_token, expected_type=TOKEN_TYPE_REFRESH)
+    user_id = int(payload["sub"])
+
+    # Verify this refresh token exists in DB (not revoked)
+    token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+    stored = await token_repo.get_refresh_token(token_hash)
+    if not stored or stored.revoked:
+        raise HTTPException(401, "Refresh token has been revoked")
+
+    # Rotate: revoke old, issue new (prevents token reuse)
+    await token_repo.revoke_refresh_token(token_hash)
+    new_access = create_access_token(user_id)
+    new_refresh = create_refresh_token(user_id)
+    await token_repo.store_refresh_token(user_id=user_id, ...)
+
+    return TokenResponse(access_token=new_access, refresh_token=new_refresh, ...)
+
+@router.post("/logout")
+async def logout(
+    refresh_token: str = Body(..., embed=True),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+    await token_repo.revoke_refresh_token(token_hash)
+    return {"message": "Logged out successfully"}`;
+
+const currentUserDep = `from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/token")
+
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    payload = decode_token(token, expected_type=TOKEN_TYPE_ACCESS)
+    user_id = int(payload["sub"])
+    user = await user_repo.get(user_id)
+    if not user:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found")
+    return user
+
+async def get_current_active_user(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    if not current_user.is_active:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Account is disabled")
+    return current_user
+
+# Role-based access — factory function returns a Depends-compatible callable
+def require_roles(*roles: UserRole):
+    async def check(user: User = Depends(get_current_active_user)) -> User:
+        if user.role not in roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Requires one of: {[r.value for r in roles]}",
+            )
+        return user
+    return Depends(check)
+
+# Usage on routes:
+@router.get("/admin/users", dependencies=[require_roles(UserRole.ADMIN)])
+async def list_all_users(): ...
+
+@router.delete("/admin/users/{id}", dependencies=[require_roles(UserRole.ADMIN)])
+async def delete_user(id: int): ...
+
+@router.get("/me")
+async def get_me(user: User = Depends(get_current_active_user)) -> UserResponse:
+    return UserResponse.model_validate(user)`;
+---
+
+<BookLayout title="FastAPI — Auth & Validation" chapterNum="05" description="Pydantic v2 deep dive, OAuth2 + JWT tokens, refresh token rotation, password hashing, and role-based access control.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 05 · FastAPI</div>
+    <h1 class="chapter-title">FastAPI — Auth & Validation</h1>
+    <p class="chapter-description">Build a complete authentication system: Pydantic v2 request/response schemas, bcrypt password hashing, JWT access + refresh tokens with rotation, and role-based guards.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">🧬 Pydantic v2 Deep Dive</h2>
+    <p>Pydantic v2 rewrote the core in Rust — 5–50× faster validation. The API also changed significantly. Know both for interviews.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/schemas/user.py</div>
+      <Code code={pydanticV2} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">Key Pydantic v2 Changes from v1</h3>
+    <table class="data-table">
+      <thead><tr><th>Feature</th><th>v1</th><th>v2</th></tr></thead>
+      <tbody>
+        <tr><td>Config</td><td><code>class Config: orm_mode = True</code></td><td><code>model_config = ConfigDict(from_attributes=True)</code></td></tr>
+        <tr><td>Validator</td><td><code>@validator("field")</code></td><td><code>@field_validator("field")</code></td></tr>
+        <tr><td>Root validator</td><td><code>@root_validator</code></td><td><code>@model_validator(mode="after")</code></td></tr>
+        <tr><td>Dict export</td><td><code>.dict()</code></td><td><code>.model_dump()</code></td></tr>
+        <tr><td>JSON export</td><td><code>.json()</code></td><td><code>.model_dump_json()</code></td></tr>
+        <tr><td>Partial update</td><td><code>exclude_unset=True</code></td><td><code>model_dump(exclude_unset=True)</code></td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>For PATCH endpoints, use <code>model_dump(exclude_unset=True)</code> to get only the fields the client actually sent. Without this, all fields default to <code>None</code> and you'll overwrite existing data.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🔐 Password Hashing</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/core/security.py</div>
+      <Code code={passwordHashing} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🎟️ JWT Tokens</h2>
+    <p>Use two tokens: a short-lived <strong>access token</strong> (15–30 min) sent with every request, and a long-lived <strong>refresh token</strong> (7–30 days) used only to get new access tokens.</p>
+
+    <div class="diagram">
+      <div class="diagram-title">JWT Token Lifecycle</div>
+      <svg viewBox="0 0 700 200" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:700px;display:block;margin:0 auto;">
+        <defs>
+          <marker id="a2" markerWidth="8" markerHeight="6" refX="6" refY="3" orient="auto">
+            <path d="M0,0 L8,3 L0,6 Z" fill="#6366f1"/>
+          </marker>
+        </defs>
+        <!-- Steps -->
+        <rect x="10" y="70" width="100" height="44" rx="7" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.5"/>
+        <text x="60" y="88" text-anchor="middle" fill="#a5b4fc" font-size="10" font-weight="700">Login</text>
+        <text x="60" y="104" text-anchor="middle" fill="#64748b" font-size="9">POST /auth/token</text>
+
+        <rect x="145" y="40" width="110" height="44" rx="7" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="200" y="58" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="700">Access Token</text>
+        <text x="200" y="74" text-anchor="middle" fill="#64748b" font-size="9">expires: 30 min</text>
+
+        <rect x="145" y="105" width="110" height="44" rx="7" fill="#3b1f5e" stroke="#8b5cf6" stroke-width="1.5"/>
+        <text x="200" y="123" text-anchor="middle" fill="#c4b5fd" font-size="10" font-weight="700">Refresh Token</text>
+        <text x="200" y="139" text-anchor="middle" fill="#64748b" font-size="9">expires: 30 days</text>
+
+        <rect x="295" y="40" width="110" height="44" rx="7" fill="#1e3a5f" stroke="#3b82f6" stroke-width="1.5"/>
+        <text x="350" y="58" text-anchor="middle" fill="#93c5fd" font-size="10" font-weight="700">API Requests</text>
+        <text x="350" y="74" text-anchor="middle" fill="#64748b" font-size="9">Authorization: Bearer</text>
+
+        <rect x="445" y="40" width="110" height="44" rx="7" fill="#422006" stroke="#f59e0b" stroke-width="1.5"/>
+        <text x="500" y="58" text-anchor="middle" fill="#fcd34d" font-size="10" font-weight="700">Token Expired</text>
+        <text x="500" y="74" text-anchor="middle" fill="#64748b" font-size="9">401 Unauthorized</text>
+
+        <rect x="445" y="105" width="110" height="44" rx="7" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="500" y="123" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="700">Refresh</text>
+        <text x="500" y="139" text-anchor="middle" fill="#64748b" font-size="9">POST /auth/refresh</text>
+
+        <!-- Arrows -->
+        <line x1="110" y1="85" x2="143" y2="66" stroke="#6366f1" stroke-width="1.5" marker-end="url(#a2)"/>
+        <line x1="110" y1="95" x2="143" y2="120" stroke="#8b5cf6" stroke-width="1.5" marker-end="url(#a2)"/>
+        <line x1="255" y1="62" x2="293" y2="62" stroke="#10b981" stroke-width="1.5" marker-end="url(#a2)"/>
+        <line x1="405" y1="62" x2="443" y2="62" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#a2)"/>
+        <line x1="500" y1="84" x2="500" y2="103" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#a2)"/>
+        <line x1="555" y1="127" x2="590" y2="127" stroke="#10b981" stroke-width="1.5" marker-end="url(#a2)"/>
+        <rect x="591" y="105" width="100" height="44" rx="7" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="641" y="123" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="700">New Tokens</text>
+        <text x="641" y="139" text-anchor="middle" fill="#64748b" font-size="9">rotated</text>
+      </svg>
+    </div>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/core/jwt.py</div>
+      <Code code={jwt} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🚪 Auth Endpoints</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/routers/auth.py</div>
+      <Code code={authEndpoints} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-warn">
+      <div class="callout-icon">⚠️</div>
+      <div class="callout-body">
+        <div class="callout-label">Security: Don't reveal which credential is wrong</div>
+        <p>Return the same error message whether the email doesn't exist or the password is wrong. Otherwise attackers can enumerate valid emails (user enumeration attack).</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">👮 Dependency-Based Auth Guards</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/dependencies/auth.py</div>
+      <Code code={currentUserDep} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Production Pattern</div>
+        <p>The <code>require_roles()</code> factory pattern is powerful — it returns a <code>Depends()</code>, so FastAPI auto-injects it. Use it as a <code>dependencies=[...]</code> parameter on the route to enforce access without polluting the function signature with auth parameters.</p>
+      </div>
+    </div>
+
+    <h3 class="sub-title">Security Checklist</h3>
+    <table class="data-table">
+      <thead><tr><th>Item</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>Passwords hashed with bcrypt (work factor ≥ 12)</td><td><span class="tag tag-green">Must have</span></td></tr>
+        <tr><td>JWT signed with strong secret (256-bit+)</td><td><span class="tag tag-green">Must have</span></td></tr>
+        <tr><td>Access tokens expire in 15–30 min</td><td><span class="tag tag-green">Must have</span></td></tr>
+        <tr><td>Refresh token rotation (revoke on use)</td><td><span class="tag tag-green">Must have</span></td></tr>
+        <tr><td>HTTPS only (never send tokens over HTTP)</td><td><span class="tag tag-green">Must have</span></td></tr>
+        <tr><td>Rate limiting on login endpoint</td><td><span class="tag tag-blue">Important</span></td></tr>
+        <tr><td>JTI tracking for refresh token revocation</td><td><span class="tag tag-blue">Important</span></td></tr>
+        <tr><td>HttpOnly cookies for web clients</td><td><span class="tag tag-yellow">Consider</span></td></tr>
+      </tbody>
+    </table>
+
+  </div>
+</BookLayout>

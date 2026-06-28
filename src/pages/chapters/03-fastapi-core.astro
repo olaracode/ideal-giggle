@@ -1,0 +1,838 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const mainPy = `# app/main.py
+from contextlib import asynccontextmanager
+from typing import AsyncGenerator
+
+import structlog
+from fastapi import FastAPI, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+
+from app.core.config import settings
+from app.db.session import engine
+from app.routers import chat, users
+
+logger = structlog.get_logger()
+
+
+# ── Lifespan (replaces @app.on_event) ─────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    """Startup/shutdown managed with a single async context manager."""
+    # ── Startup ──
+    logger.info("startup", env=settings.ENVIRONMENT)
+
+    # 1. Warm up the DB connection pool
+    async with engine.begin() as conn:
+        await conn.run_sync(lambda c: None)  # verify connectivity
+
+    # 2. (Optional) Pre-load an embedding model into app state
+    # app.state.embed_model = SentenceTransformer("all-MiniLM-L6-v2")
+
+    logger.info("startup_complete")
+    yield  # ← application runs here
+
+    # ── Shutdown ──
+    logger.info("shutdown_start")
+    await engine.dispose()
+    logger.info("shutdown_complete")
+
+
+# ── App factory ────────────────────────────────────────────────────────────────
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title=settings.PROJECT_NAME,
+        version="1.0.0",
+        openapi_url=f"{settings.API_V1_STR}/openapi.json",
+        lifespan=lifespan,
+    )
+
+    # ── Middleware (applied in reverse registration order) ─────────────────────
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.ALLOWED_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # ── Exception Handlers ─────────────────────────────────────────────────────
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errors = [
+            {
+                "field": ".".join(str(loc) for loc in e["loc"][1:]),
+                "message": e["msg"],
+                "type": e["type"],
+            }
+            for e in exc.errors()
+        ]
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={"detail": "Validation failed", "errors": errors},
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        logger.exception("unhandled_error", path=request.url.path)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "Internal server error"},
+        )
+
+    # ── Routers ────────────────────────────────────────────────────────────────
+    app.include_router(chat.router, prefix=settings.API_V1_STR)
+    app.include_router(users.router, prefix=settings.API_V1_STR)
+
+    return app
+
+
+app = create_app()
+`;
+
+const configPy = `# app/core/config.py
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import AnyHttpUrl, PostgresDsn, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+    )
+
+    # ── Core ──────────────────────────────────────────────────────────────────
+    ENVIRONMENT: Literal["development", "staging", "production"] = "development"
+    PROJECT_NAME: str = "FastAPI LLM"
+    API_V1_STR: str = "/api/v1"
+    SECRET_KEY: str  # required — no default
+
+    # ── Database ──────────────────────────────────────────────────────────────
+    DATABASE_URL: PostgresDsn  # e.g. postgresql+asyncpg://user:pw@host:5432/db
+
+    # ── CORS ─────────────────────────────────────────────────────────────────
+    ALLOWED_ORIGINS: list[AnyHttpUrl] = []
+
+    @field_validator("ALLOWED_ORIGINS", mode="before")
+    @classmethod
+    def parse_cors(cls, v: str | list[str]) -> list[str]:
+        if isinstance(v, str):
+            return [origin.strip() for origin in v.split(",")]
+        return v
+
+    # ── LLM ───────────────────────────────────────────────────────────────────
+    ANTHROPIC_API_KEY: str = ""
+    LLM_MAX_TOKENS: int = 4096
+    LLM_MODEL: str = "claude-opus-4-5"
+
+    # ── Convenience properties ─────────────────────────────────────────────────
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT == "production"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Cached settings — reads .env exactly once per process."""
+    return Settings()
+
+
+# Import this singleton everywhere
+settings = get_settings()
+`;
+
+const chatRouterPy = `# app/routers/chat.py
+from uuid import UUID
+
+from fastapi import APIRouter, BackgroundTasks, Depends, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.dependencies.auth import get_current_user
+from app.dependencies.db import get_db
+from app.models.user import User
+from app.schemas.chat import ChatRequest, ChatResponse, MessageOut
+from app.services.chat_service import ChatService
+
+router = APIRouter(
+    prefix="/chat",
+    tags=["chat"],
+    # All routes in this router require authentication
+    dependencies=[Depends(get_current_user)],
+)
+
+
+@router.post(
+    "/completions",
+    response_model=ChatResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Generate a chat completion",
+)
+async def create_completion(
+    body: ChatRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ChatResponse:
+    service = ChatService(db)
+    response = await service.complete(body, user_id=current_user.id)
+
+    # Persist the exchange asynchronously — don't block the response
+    background_tasks.add_task(
+        service.save_message,
+        user_id=current_user.id,
+        request=body,
+        response=response,
+    )
+
+    return response
+
+
+@router.get(
+    "/history",
+    response_model=list[MessageOut],
+    summary="Retrieve chat history for the current user",
+)
+async def get_history(
+    limit: int = 50,
+    offset: int = 0,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[MessageOut]:
+    service = ChatService(db)
+    return await service.get_history(
+        user_id=current_user.id, limit=limit, offset=offset
+    )
+
+
+@router.delete(
+    "/history/{message_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a specific message",
+)
+async def delete_message(
+    message_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> None:
+    service = ChatService(db)
+    await service.delete_message(message_id=message_id, user_id=current_user.id)
+`;
+
+const middlewarePy = `# app/middleware/logging.py  — attach to app via app.middleware("http")
+import time
+import uuid
+
+from fastapi import Request, Response
+import structlog
+
+logger = structlog.get_logger()
+
+
+async def request_id_middleware(request: Request, call_next) -> Response:
+    """
+    Inject a unique X-Request-ID header into every request/response.
+    Order: this should be the OUTERMOST middleware so the ID is available
+    everywhere down the stack.
+    """
+    request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+
+    # Make request_id available to handlers via request.state
+    request.state.request_id = request_id
+
+    response: Response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+async def timing_middleware(request: Request, call_next) -> Response:
+    """
+    Log request path + duration. Useful for p95/p99 latency monitoring.
+    """
+    start = time.perf_counter()
+    response: Response = await call_next(request)
+    duration_ms = (time.perf_counter() - start) * 1000
+
+    logger.info(
+        "http_request",
+        method=request.method,
+        path=request.url.path,
+        status_code=response.status_code,
+        duration_ms=round(duration_ms, 2),
+        request_id=getattr(request.state, "request_id", None),
+    )
+    return response
+
+
+# ── Registration in main.py ────────────────────────────────────────────────────
+# Middleware is applied in REVERSE registration order.
+# Last registered = outermost = runs first on request, last on response.
+#
+# app.middleware("http")(timing_middleware)      # runs 2nd on request
+# app.middleware("http")(request_id_middleware)  # runs 1st on request (outermost)
+`;
+
+const lifespanStatePy = `# Accessing lifespan state in a route handler
+from fastapi import Request
+
+@router.get("/health")
+async def health(request: Request):
+    # Access anything stored in app.state during lifespan startup
+    # e.g. request.app.state.embed_model
+    return {
+        "status": "ok",
+        "model_loaded": hasattr(request.app.state, "embed_model"),
+    }
+`;
+
+const exceptionsPy = `# app/core/exceptions.py — custom exception hierarchy
+from fastapi import HTTPException, status
+
+
+class AppHTTPException(HTTPException):
+    """Base for all application-level HTTP exceptions."""
+    def __init__(self, detail: str, status_code: int = status.HTTP_400_BAD_REQUEST):
+        super().__init__(status_code=status_code, detail=detail)
+
+
+class NotFoundException(AppHTTPException):
+    def __init__(self, resource: str, id: str | int):
+        super().__init__(
+            detail=f"{resource} with id={id!r} not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+
+class ForbiddenException(AppHTTPException):
+    def __init__(self, action: str = "perform this action"):
+        super().__init__(
+            detail=f"You are not permitted to {action}",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+
+class ConflictException(AppHTTPException):
+    def __init__(self, detail: str = "Resource already exists"):
+        super().__init__(detail=detail, status_code=status.HTTP_409_CONFLICT)
+
+
+# Usage in a route:
+# raise NotFoundException(resource="User", id=user_id)
+`;
+
+const backgroundTasksPy = `# Background tasks — real patterns
+from fastapi import BackgroundTasks, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.dependencies.db import get_db
+from app.schemas.chat import ChatRequest, ChatResponse
+
+
+# ── Pattern 1: inject BackgroundTasks directly ─────────────────────────────────
+@router.post("/completions")
+async def create_completion(
+    body: ChatRequest,
+    background_tasks: BackgroundTasks,       # FastAPI injects this automatically
+    db: AsyncSession = Depends(get_db),
+) -> ChatResponse:
+    response = await llm_service.complete(body)
+
+    # Schedule lightweight work — runs AFTER the response is sent
+    background_tasks.add_task(
+        save_chat_to_db,   # the coroutine
+        db=db,
+        request=body,
+        response=response,
+    )
+    return response
+
+
+async def save_chat_to_db(
+    db: AsyncSession,
+    request: ChatRequest,
+    response: ChatResponse,
+) -> None:
+    """Persists a chat exchange. Lightweight — fast DB insert only."""
+    from app.models.message import Message
+    msg = Message(
+        role="user",
+        content=request.messages[-1].content,
+        response=response.content,
+        tokens_used=response.usage.total_tokens,
+    )
+    db.add(msg)
+    await db.commit()
+
+
+# ── Pattern 2: background tasks via Depends (reusable) ────────────────────────
+class AnalyticsService:
+    def __init__(self, tasks: BackgroundTasks):
+        self.tasks = tasks
+
+    def track_event(self, event: str, **kwargs) -> None:
+        self.tasks.add_task(self._send_event, event, kwargs)
+
+    async def _send_event(self, event: str, data: dict) -> None:
+        # e.g. POST to analytics endpoint
+        pass
+
+
+def get_analytics(tasks: BackgroundTasks) -> AnalyticsService:
+    return AnalyticsService(tasks)
+
+
+# ── When NOT to use BackgroundTasks ───────────────────────────────────────────
+# ✗ CPU-intensive work (blocks the event loop)
+# ✗ Tasks that must survive server restarts
+# ✗ Tasks that need retries on failure
+# ✗ Long-running jobs (> ~30 seconds)
+#
+# Use instead: Celery + Redis, ARQ, or Dramatiq for heavy background work
+`;
+---
+
+<BookLayout title="FastAPI Core" chapterNum="03" description="Project structure, routers, middleware, lifespan, exception handling, and background tasks for production FastAPI apps.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 03 · FastAPI</div>
+    <h1 class="chapter-title">FastAPI Core</h1>
+    <p class="chapter-description">
+      Production-grade project structure, API versioning, middleware stacks, lifespan management, and background tasks — the architecture patterns that senior engineers reach for on day one.
+    </p>
+  </div>
+
+  <div class="chapter-body">
+
+    <!-- ── 1. Project Structure ─────────────────────────────────────────── -->
+    <h2 class="section-title">1. Professional Project Structure</h2>
+
+    <p>A well-organised FastAPI project separates concerns into distinct layers. Here is the canonical layout used in production LLM applications:</p>
+
+    <div class="code-wrap">
+      <div class="code-label">directory layout</div>
+      <Code code={`app/
+├── main.py               # App factory, lifespan, middleware, routers
+├── routers/
+│   ├── __init__.py
+│   ├── chat.py           # POST /api/v1/chat/completions
+│   └── users.py          # CRUD /api/v1/users
+├── models/               # SQLAlchemy ORM models (DB schema)
+│   ├── __init__.py
+│   ├── user.py
+│   └── message.py
+├── schemas/              # Pydantic request / response models
+│   ├── __init__.py
+│   ├── chat.py
+│   └── user.py
+├── services/             # Business logic — no HTTP, no DB sessions
+│   ├── chat_service.py
+│   └── user_service.py
+├── dependencies/         # Reusable FastAPI Depends() callables
+│   ├── auth.py           # get_current_user
+│   └── db.py             # get_db
+├── core/
+│   ├── config.py         # pydantic-settings Settings class
+│   ├── security.py       # JWT encode/decode, password hashing
+│   └── exceptions.py     # Custom HTTPException subclasses
+├── middleware/
+│   └── logging.py        # request_id, timing middlewares
+└── db/
+    ├── session.py         # create_async_engine, async_sessionmaker
+    └── base.py            # DeclarativeBase`} lang="text" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>Interviewers often ask "how do you structure a FastAPI app?" Walk through these layers: <strong>routers</strong> handle HTTP, <strong>services</strong> hold business logic, <strong>repositories</strong> touch the DB, <strong>schemas</strong> validate I/O, and <strong>dependencies</strong> wire it all together via <code>Depends()</code>. Separating services from routers makes unit testing trivial.</p>
+      </div>
+    </div>
+
+    <h3 class="sub-title">app/main.py — App factory with lifespan</h3>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/main.py</div>
+      <Code code={mainPy} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">app/core/config.py — Settings with pydantic-settings</h3>
+
+    <p>Using <code>pydantic-settings</code> gives you environment variable parsing, validation, and type coercion for free. The <code>@lru_cache</code> decorator ensures <code>.env</code> is read exactly once per process.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/core/config.py</div>
+      <Code code={configPy} lang="python" theme="github-dark" />
+    </div>
+
+    <!-- ── 2. Routers & API Versioning ──────────────────────────────────── -->
+    <h2 class="section-title">2. Routers & API Versioning</h2>
+
+    <p>FastAPI's <code>APIRouter</code> lets you group related endpoints, apply shared dependencies and tags, and mount everything under a versioned prefix.</p>
+
+    <h3 class="sub-title">Versioning strategy</h3>
+
+    <p>The simplest and most interviewable versioning strategy is <strong>URL-prefix versioning</strong>. Mount all routers under <code>/api/v1/</code> in <code>main.py</code>. When you need v2, create a new set of routers and include them under <code>/api/v2/</code> — old clients keep working unchanged.</p>
+
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Strategy</th>
+          <th>Example</th>
+          <th>Verdict</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>URL prefix</td>
+          <td><code>/api/v1/chat</code></td>
+          <td><span class="tag tag-green">Recommended</span> — explicit, cache-friendly</td>
+        </tr>
+        <tr>
+          <td>Header versioning</td>
+          <td><code>Accept: application/vnd.api+json;version=1</code></td>
+          <td><span class="tag tag-yellow">Complex</span> — harder to test in browser</td>
+        </tr>
+        <tr>
+          <td>Query param</td>
+          <td><code>/chat?version=1</code></td>
+          <td><span class="tag tag-red">Avoid</span> — leaks into caches, hard to deprecate</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3 class="sub-title">Complete chat router</h3>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/routers/chat.py</div>
+      <Code code={chatRouterPy} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Best Practice</div>
+        <p>Place authentication in the router-level <code>dependencies=[...]</code> list, not on individual routes. This makes it impossible to accidentally expose an endpoint without auth — every route in the router is automatically protected.</p>
+      </div>
+    </div>
+
+    <!-- ── 3. Middleware ─────────────────────────────────────────────────── -->
+    <h2 class="section-title">3. Middleware</h2>
+
+    <h3 class="sub-title">How middleware stacking works</h3>
+
+    <p>FastAPI middleware is a chain of ASGI callables. The <strong>last registered</strong> middleware is the <strong>outermost</strong> — it runs first on the way in and last on the way out. This is counter-intuitive and frequently tested in interviews.</p>
+
+    <div class="diagram">
+      <div class="diagram-title">Middleware Execution Order (3 middlewares registered)</div>
+      <svg viewBox="0 0 700 220" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:700px;display:block;margin:0 auto;">
+        <!-- outer box RequestID -->
+        <rect x="10" y="10" width="680" height="200" rx="10" fill="rgba(99,102,241,0.06)" stroke="rgba(99,102,241,0.3)" stroke-width="1.5"/>
+        <text x="26" y="32" font-size="11" fill="#6366f1" font-family="monospace" font-weight="700">request_id_middleware (registered last → runs first)</text>
+        <!-- mid box Timing -->
+        <rect x="40" y="44" width="620" height="140" rx="8" fill="rgba(139,92,246,0.06)" stroke="rgba(139,92,246,0.3)" stroke-width="1.5"/>
+        <text x="56" y="64" font-size="11" fill="#a78bfa" font-family="monospace" font-weight="700">timing_middleware</text>
+        <!-- inner box CORS -->
+        <rect x="72" y="78" width="556" height="90" rx="6" fill="rgba(16,185,129,0.06)" stroke="rgba(16,185,129,0.25)" stroke-width="1.5"/>
+        <text x="88" y="96" font-size="11" fill="#34d399" font-family="monospace" font-weight="700">CORSMiddleware (registered first → runs last)</text>
+        <!-- Route handler -->
+        <rect x="200" y="110" width="300" height="44" rx="6" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+        <text x="350" y="136" font-size="12" fill="#f1f5f9" text-anchor="middle" font-family="monospace">Route Handler</text>
+        <!-- arrows -->
+        <path d="M 160 132 L 196 132" stroke="#6366f1" stroke-width="1.5" marker-end="url(#arr)"/>
+        <path d="M 504 132 L 540 132" stroke="#6366f1" stroke-width="1.5" marker-end="url(#arr2)" transform="rotate(180 522 132)"/>
+        <text x="118" y="128" font-size="9" fill="#94a3b8" font-family="monospace">→ request</text>
+        <text x="510" y="128" font-size="9" fill="#94a3b8" font-family="monospace">response →</text>
+        <defs>
+          <marker id="arr" markerWidth="6" markerHeight="6" refX="6" refY="3" orient="auto">
+            <path d="M0,0 L6,3 L0,6" fill="none" stroke="#6366f1" stroke-width="1.2"/>
+          </marker>
+          <marker id="arr2" markerWidth="6" markerHeight="6" refX="6" refY="3" orient="auto">
+            <path d="M0,0 L6,3 L0,6" fill="none" stroke="#6366f1" stroke-width="1.2"/>
+          </marker>
+        </defs>
+      </svg>
+    </div>
+
+    <h3 class="sub-title">Request ID &amp; Timing middleware</h3>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/middleware/logging.py</div>
+      <Code code={middlewarePy} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">CORS for LLM apps</h3>
+
+    <p>LLM apps typically serve a React/Next.js frontend on a different origin. Configure <code>CORSMiddleware</code> to allow only known origins in production:</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · CORS configuration</div>
+      <Code code={`# In production, never use allow_origins=["*"] with allow_credentials=True.
+# The browser will block such responses — it's a security spec requirement.
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://myapp.com",
+        "https://www.myapp.com",
+    ],
+    allow_credentials=True,   # needed for cookie-based auth
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],  # let the browser read this header
+    max_age=600,              # cache preflight for 10 minutes
+)`} lang="python" theme="github-dark" />
+    </div>
+
+    <!-- ── 4. Lifespan Events ─────────────────────────────────────────────── -->
+    <h2 class="section-title">4. Lifespan Events</h2>
+
+    <p>FastAPI 0.93+ introduced the <code>lifespan</code> parameter as the replacement for deprecated <code>@app.on_event("startup")</code> and <code>@app.on_event("shutdown")</code> decorators. It uses a single <code>@asynccontextmanager</code> — everything before the <code>yield</code> is startup; everything after is shutdown.</p>
+
+    <div class="two-col">
+      <div class="cmp-card">
+        <h4 style="color:#f87171;">❌ Old style (deprecated)</h4>
+        <Code code={`@app.on_event("startup")
+async def startup():
+    await init_db()
+    app.state.model = load_model()
+
+@app.on_event("shutdown")
+async def shutdown():
+    await engine.dispose()`} lang="python" theme="github-dark" />
+      </div>
+      <div class="cmp-card">
+        <h4 style="color:#34d399;">✅ New style (0.93+)</h4>
+        <Code code={`@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()          # startup
+    app.state.model = load_model()
+    yield                    # app runs
+    await engine.dispose()   # shutdown`} lang="python" theme="github-dark" />
+      </div>
+    </div>
+
+    <h3 class="sub-title">Accessing lifespan state in route handlers</h3>
+
+    <div class="code-wrap">
+      <div class="code-label">python · accessing app.state</div>
+      <Code code={lifespanStatePy} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-info">
+      <div class="callout-icon">ℹ️</div>
+      <div class="callout-body">
+        <div class="callout-label">Why the change?</div>
+        <p>The old <code>@app.on_event</code> pattern had two problems: (1) startup and shutdown were defined in separate functions, making it easy to forget the cleanup half; (2) it was incompatible with pytest-asyncio's app fixture pattern. The <code>lifespan</code> context manager solves both — tests can override it with a custom fixture, and both phases live in one function.</p>
+      </div>
+    </div>
+
+    <!-- ── 5. Exception Handlers ─────────────────────────────────────────── -->
+    <h2 class="section-title">5. Exception Handlers</h2>
+
+    <p>FastAPI lets you register handlers for specific exception types. Two are most important: <code>RequestValidationError</code> (Pydantic validation failures) and a catch-all for unhandled exceptions.</p>
+
+    <h3 class="sub-title">Custom exception hierarchy</h3>
+
+    <div class="code-wrap">
+      <div class="code-label">python · app/core/exceptions.py</div>
+      <Code code={exceptionsPy} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">Structured error response format</h3>
+
+    <p>Standardising your error shape means frontend engineers only need to handle one error format across your entire API:</p>
+
+    <div class="code-wrap">
+      <div class="code-label">json · error response shape</div>
+      <Code code={`// 422 Validation error
+{
+  "detail": "Validation failed",
+  "errors": [
+    { "field": "email", "message": "value is not a valid email address", "type": "value_error" },
+    { "field": "password", "message": "String should have at least 8 characters", "type": "string_too_short" }
+  ]
+}
+
+// 404 Not found
+{ "detail": "User with id='abc-123' not found" }
+
+// 500 Internal server error
+{ "detail": "Internal server error" }`} lang="json" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-warn">
+      <div class="callout-icon">⚠️</div>
+      <div class="callout-body">
+        <div class="callout-label">Never leak internals</div>
+        <p>Your catch-all handler should <strong>never</strong> include the raw exception message in the 500 response body — it may contain database schema details, file paths, or API keys. Always log the full traceback server-side and return only a generic message to the client.</p>
+      </div>
+    </div>
+
+    <!-- ── 6. Background Tasks ────────────────────────────────────────────── -->
+    <h2 class="section-title">6. Background Tasks</h2>
+
+    <p><code>BackgroundTasks</code> runs lightweight async work <em>after</em> the HTTP response is sent, on the same event loop. It is ideal for non-critical side effects like saving chat history, sending emails, or updating analytics counters.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · background task patterns</div>
+      <Code code={backgroundTasksPy} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>A common interview question: "how do you send a welcome email without slowing down the registration endpoint?" The correct answer for simple cases is <code>BackgroundTasks</code>. Then mention its limitations — no persistence, no retries, no distributed workers — and explain when you'd reach for <strong>ARQ</strong> (async Redis Queue) or <strong>Celery</strong> instead.</p>
+      </div>
+    </div>
+
+    <!-- ── Architecture Diagram ───────────────────────────────────────────── -->
+    <h2 class="section-title">Request Lifecycle Diagram</h2>
+
+    <div class="diagram">
+      <div class="diagram-title">FastAPI Request Lifecycle</div>
+      <svg viewBox="0 0 720 340" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:720px;display:block;margin:0 auto;">
+        <!-- Client -->
+        <rect x="10" y="140" width="90" height="44" rx="8" fill="rgba(99,102,241,0.15)" stroke="rgba(99,102,241,0.4)" stroke-width="1.5"/>
+        <text x="55" y="166" text-anchor="middle" font-size="12" fill="#a5b4fc" font-family="Inter,sans-serif" font-weight="600">Client</text>
+
+        <!-- Arrow 1 -->
+        <path d="M 100 162 L 134 162" stroke="#6366f1" stroke-width="1.5" marker-end="url(#a1)"/>
+        <defs>
+          <marker id="a1" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8" fill="none" stroke="#6366f1" stroke-width="1.5"/>
+          </marker>
+          <marker id="a2" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8" fill="none" stroke="#8b5cf6" stroke-width="1.5"/>
+          </marker>
+          <marker id="a3" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8" fill="none" stroke="#10b981" stroke-width="1.5"/>
+          </marker>
+          <marker id="a4" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8" fill="none" stroke="#f59e0b" stroke-width="1.5"/>
+          </marker>
+          <marker id="a5" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8" fill="none" stroke="#ec4899" stroke-width="1.5"/>
+          </marker>
+          <marker id="a6" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8" fill="none" stroke="#6366f1" stroke-width="1.5"/>
+          </marker>
+        </defs>
+
+        <!-- Middleware -->
+        <rect x="134" y="110" width="110" height="104" rx="8" fill="rgba(139,92,246,0.1)" stroke="rgba(139,92,246,0.35)" stroke-width="1.5"/>
+        <text x="189" y="135" text-anchor="middle" font-size="11" fill="#a78bfa" font-family="Inter,sans-serif" font-weight="700">Middleware</text>
+        <text x="189" y="153" text-anchor="middle" font-size="9.5" fill="#7c3aed" font-family="monospace">request_id</text>
+        <text x="189" y="168" text-anchor="middle" font-size="9.5" fill="#7c3aed" font-family="monospace">timing</text>
+        <text x="189" y="183" text-anchor="middle" font-size="9.5" fill="#7c3aed" font-family="monospace">CORS</text>
+        <text x="189" y="200" text-anchor="middle" font-size="9.5" fill="#7c3aed" font-family="monospace">auth (if global)</text>
+
+        <!-- Arrow 2 -->
+        <path d="M 244 162 L 278 162" stroke="#8b5cf6" stroke-width="1.5" marker-end="url(#a2)"/>
+
+        <!-- Router -->
+        <rect x="278" y="130" width="110" height="64" rx="8" fill="rgba(16,185,129,0.1)" stroke="rgba(16,185,129,0.35)" stroke-width="1.5"/>
+        <text x="333" y="152" text-anchor="middle" font-size="11" fill="#34d399" font-family="Inter,sans-serif" font-weight="700">Router</text>
+        <text x="333" y="170" text-anchor="middle" font-size="9.5" fill="#059669" font-family="monospace">prefix match</text>
+        <text x="333" y="185" text-anchor="middle" font-size="9.5" fill="#059669" font-family="monospace">route deps</text>
+
+        <!-- Arrow 3 -->
+        <path d="M 388 162 L 422 162" stroke="#10b981" stroke-width="1.5" marker-end="url(#a3)"/>
+
+        <!-- Dependencies -->
+        <rect x="422" y="110" width="110" height="104" rx="8" fill="rgba(245,158,11,0.1)" stroke="rgba(245,158,11,0.35)" stroke-width="1.5"/>
+        <text x="477" y="133" text-anchor="middle" font-size="11" fill="#fbbf24" font-family="Inter,sans-serif" font-weight="700">Dependencies</text>
+        <text x="477" y="151" text-anchor="middle" font-size="9.5" fill="#d97706" font-family="monospace">get_db()</text>
+        <text x="477" y="166" text-anchor="middle" font-size="9.5" fill="#d97706" font-family="monospace">get_current_user()</text>
+        <text x="477" y="181" text-anchor="middle" font-size="9.5" fill="#d97706" font-family="monospace">rate_limit()</text>
+        <text x="477" y="196" text-anchor="middle" font-size="9.5" fill="#d97706" font-family="monospace">validate_plan()</text>
+
+        <!-- Arrow 4 -->
+        <path d="M 532 162 L 566 162" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#a4)"/>
+
+        <!-- Handler -->
+        <rect x="566" y="130" width="110" height="64" rx="8" fill="rgba(236,72,153,0.1)" stroke="rgba(236,72,153,0.35)" stroke-width="1.5"/>
+        <text x="621" y="152" text-anchor="middle" font-size="11" fill="#f472b6" font-family="Inter,sans-serif" font-weight="700">Handler</text>
+        <text x="621" y="170" text-anchor="middle" font-size="9.5" fill="#be185d" font-family="monospace">service call</text>
+        <text x="621" y="185" text-anchor="middle" font-size="9.5" fill="#be185d" font-family="monospace">return response</text>
+
+        <!-- Background tasks box -->
+        <rect x="566" y="240" width="110" height="54" rx="8" fill="rgba(99,102,241,0.08)" stroke="rgba(99,102,241,0.25)" stroke-width="1" stroke-dasharray="4 2"/>
+        <text x="621" y="262" text-anchor="middle" font-size="10" fill="#6366f1" font-family="Inter,sans-serif" font-weight="600">Background</text>
+        <text x="621" y="278" text-anchor="middle" font-size="10" fill="#6366f1" font-family="Inter,sans-serif" font-weight="600">Tasks</text>
+        <text x="621" y="292" text-anchor="middle" font-size="8.5" fill="#4f46e5" font-family="monospace">(after response)</text>
+        <path d="M 621 194 L 621 238" stroke="#6366f1" stroke-width="1" stroke-dasharray="3 2" marker-end="url(#a6)"/>
+
+        <!-- Response arrow back -->
+        <path d="M 566 175 L 110 175" stroke="rgba(148,163,184,0.4)" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#ar)"/>
+        <defs>
+          <marker id="ar" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8" fill="none" stroke="rgba(148,163,184,0.5)" stroke-width="1.5"/>
+          </marker>
+        </defs>
+        <text x="340" y="195" text-anchor="middle" font-size="9" fill="#64748b" font-family="monospace">response (reverse through middleware)</text>
+
+        <!-- Labels -->
+        <text x="360" y="44" text-anchor="middle" font-size="13" fill="#f1f5f9" font-family="Inter,sans-serif" font-weight="700">FastAPI ASGI Request Lifecycle</text>
+        <text x="360" y="64" text-anchor="middle" font-size="10" fill="#64748b" font-family="Inter,sans-serif">Solid arrows = request path · Dashed = response path</text>
+      </svg>
+    </div>
+
+    <!-- ── Quick Reference ───────────────────────────────────────────────── -->
+    <h2 class="section-title">Quick Reference</h2>
+
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Concept</th>
+          <th>API Surface</th>
+          <th>When to use</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Route grouping</td>
+          <td><code>APIRouter(prefix=..., tags=..., dependencies=...)</code></td>
+          <td>Always — keep routes in separate files</td>
+        </tr>
+        <tr>
+          <td>Startup / Shutdown</td>
+          <td><code>@asynccontextmanager lifespan(app)</code></td>
+          <td>DB pools, ML models, external connections</td>
+        </tr>
+        <tr>
+          <td>Shared middleware</td>
+          <td><code>app.add_middleware(...)</code></td>
+          <td>CORS, request IDs, timing, rate limiting</td>
+        </tr>
+        <tr>
+          <td>Validation errors</td>
+          <td><code>@app.exception_handler(RequestValidationError)</code></td>
+          <td>Standardise 422 response shape</td>
+        </tr>
+        <tr>
+          <td>Light async side-effects</td>
+          <td><code>BackgroundTasks.add_task()</code></td>
+          <td>DB writes, emails, analytics after response</td>
+        </tr>
+        <tr>
+          <td>Heavy async work</td>
+          <td>ARQ / Celery + Redis broker</td>
+          <td>Long jobs, retries, distributed workers</td>
+        </tr>
+      </tbody>
+    </table>
+
+  </div>
+</BookLayout>

@@ -1,0 +1,505 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const useStreamHook = `import { useCallback, useEffect, useRef, useState } from 'react';
+
+export interface Message {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  status: 'streaming' | 'done' | 'error';
+  usage?: { input: number; output: number };
+  error?: string;
+}
+
+type StreamStatus = 'idle' | 'connecting' | 'streaming';
+
+interface UseStreamOptions {
+  endpoint: string;
+  getToken: () => string | null;
+  maxRetries?: number;
+  onError?: (err: Error) => void;
+}
+
+interface UseStreamReturn {
+  messages: Message[];
+  status: StreamStatus;
+  isStreaming: boolean;
+  sendMessage: (content: string) => Promise<void>;
+  stopStream: () => void;
+  clearMessages: () => void;
+}
+
+export function useStream({
+  endpoint,
+  getToken,
+  maxRetries = 2,
+  onError,
+}: UseStreamOptions): UseStreamReturn {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [status, setStatus] = useState<StreamStatus>('idle');
+  const abortRef = useRef<AbortController | null>(null);
+  const bufferRef = useRef('');
+
+  const updateLastMessage = useCallback(
+    (updater: (msg: Message) => Message) => {
+      setMessages(prev => {
+        if (prev.length === 0) return prev;
+        const updated = [...prev];
+        updated[updated.length - 1] = updater(updated[updated.length - 1]);
+        return updated;
+      });
+    },
+    [],
+  );
+
+  const doStream = useCallback(
+    async (userContent: string, attempt: number): Promise<void> => {
+      const token = getToken();
+      if (!token) throw new Error('Not authenticated');
+
+      abortRef.current = new AbortController();
+      const { signal } = abortRef.current;
+
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: \`Bearer \${token}\`,
+        },
+        body: JSON.stringify({ message: userContent }),
+        signal,
+      });
+
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail ?? \`HTTP \${response.status}\`);
+      }
+
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      bufferRef.current = '';
+
+      setStatus('streaming');
+      updateLastMessage(m => ({ ...m, status: 'streaming' }));
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done || signal.aborted) break;
+
+        bufferRef.current += decoder.decode(value, { stream: true });
+
+        const parts = bufferRef.current.split('\\n\\n');
+        bufferRef.current = parts.pop() ?? '';
+
+        for (const raw of parts) {
+          if (!raw.trim()) continue;
+          let evType = 'message';
+          const dataLines: string[] = [];
+          for (const line of raw.split('\\n')) {
+            if (line.startsWith('event: ')) evType = line.slice(7);
+            else if (line.startsWith('data: ')) dataLines.push(line.slice(6));
+          }
+          if (!dataLines.length) continue;
+          const data = JSON.parse(dataLines.join('\\n'));
+          if (evType === 'token') {
+            updateLastMessage(m => ({ ...m, content: m.content + data.text }));
+          } else if (data.type === 'done') {
+            updateLastMessage(m => ({ ...m, status: 'done', usage: data.usage }));
+          } else if (data.type === 'error') {
+            throw new Error(data.message);
+          }
+        }
+      }
+    },
+    [endpoint, getToken, updateLastMessage],
+  );
+
+  const sendMessage = useCallback(
+    async (content: string): Promise<void> => {
+      abortRef.current?.abort();
+
+      // Optimistic: add both user and placeholder assistant message
+      const userMsg: Message = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content,
+        status: 'done',
+      };
+      const assistantMsg: Message = {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+      };
+      setMessages(prev => [...prev, userMsg, assistantMsg]);
+      setStatus('connecting');
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          await doStream(content, attempt);
+          setStatus('idle');
+          return;
+        } catch (err) {
+          if ((err as Error).name === 'AbortError') {
+            updateLastMessage(m => ({ ...m, status: 'done' }));
+            setStatus('idle');
+            return;
+          }
+          if (attempt === maxRetries) {
+            const msg = (err as Error).message;
+            updateLastMessage(m => ({ ...m, status: 'error', error: msg }));
+            setStatus('idle');
+            onError?.(err as Error);
+            return;
+          }
+          // Exponential backoff before retry
+          const delay = Math.min(500 * 2 ** attempt, 4000);
+          await new Promise(r => setTimeout(r, delay));
+          updateLastMessage(m => ({ ...m, content: '', status: 'streaming' }));
+        }
+      }
+    },
+    [doStream, maxRetries, onError, updateLastMessage],
+  );
+
+  const stopStream = useCallback(() => {
+    abortRef.current?.abort();
+    updateLastMessage(m => ({ ...m, status: 'done' }));
+    setStatus('idle');
+  }, [updateLastMessage]);
+
+  const clearMessages = useCallback(() => {
+    abortRef.current?.abort();
+    setMessages([]);
+    setStatus('idle');
+  }, []);
+
+  // Abort on unmount
+  useEffect(() => () => { abortRef.current?.abort(); }, []);
+
+  return {
+    messages,
+    status,
+    isStreaming: status !== 'idle',
+    sendMessage,
+    stopStream,
+    clearMessages,
+  };
+}`;
+
+const throttledUpdates = `import { useCallback, useRef } from 'react';
+
+// Problem: Claude can output 50+ tokens/sec
+// Calling setState for every token = 50 re-renders/sec = janky UI
+//
+// Fix: batch token updates per animation frame (16ms)
+// React 18's automatic batching helps, but explicit batching is safer
+
+export function useTokenThrottle(
+  onFlush: (accumulated: string) => void,
+  flushIntervalMs = 16,  // ~60fps
+) {
+  const bufferRef = useRef('');
+  const rafRef = useRef<number>();
+
+  const addToken = useCallback(
+    (token: string) => {
+      bufferRef.current += token;
+
+      if (!rafRef.current) {
+        rafRef.current = requestAnimationFrame(() => {
+          if (bufferRef.current) {
+            onFlush(bufferRef.current);
+            bufferRef.current = '';
+          }
+          rafRef.current = undefined;
+        });
+      }
+    },
+    [onFlush],
+  );
+
+  const flush = useCallback(() => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    if (bufferRef.current) {
+      onFlush(bufferRef.current);
+      bufferRef.current = '';
+    }
+    rafRef.current = undefined;
+  }, [onFlush]);
+
+  return { addToken, flush };
+}`;
+
+const streamingMarkdown = `import ReactMarkdown from 'react-markdown';
+import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { vscDarkPlus } from 'react-syntax-highlighter/dist/cjs/styles/prism';
+import { useEffect, useRef } from 'react';
+
+// Problem: incomplete markdown during streaming
+// e.g. "\`\`\`python\\ndef foo" — code block not closed yet
+// ReactMarkdown renders this as raw text until \`\`\` closes
+
+function StreamingMarkdown({
+  content,
+  isStreaming,
+}: {
+  content: string;
+  isStreaming: boolean;
+}) {
+  // Add blinking cursor at end while streaming
+  const displayContent = isStreaming ? content + '▋' : content;
+
+  return (
+    <ReactMarkdown
+      components={{
+        code({ className, children, ...props }) {
+          const match = /language-(\\w+)/.exec(className ?? '');
+          const codeStr = String(children).replace(/\\n$/, '');
+
+          return match ? (
+            <SyntaxHighlighter
+              style={vscDarkPlus}
+              language={match[1]}
+              PreTag="div"
+            >
+              {codeStr}
+            </SyntaxHighlighter>
+          ) : (
+            <code className={className} {...props}>
+              {children}
+            </code>
+          );
+        },
+        // Style other markdown elements
+        p: ({ children }) => <p style={{ marginBottom: '0.75rem' }}>{children}</p>,
+        ul: ({ children }) => <ul style={{ paddingLeft: '1.5rem', marginBottom: '0.75rem' }}>{children}</ul>,
+      }}
+    >
+      {displayContent}
+    </ReactMarkdown>
+  );
+}
+
+// Auto-scroll to bottom during streaming
+function useAutoScroll(
+  ref: React.RefObject<HTMLDivElement>,
+  dependency: unknown,
+) {
+  const shouldScrollRef = useRef(true);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !shouldScrollRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [dependency, ref]);
+
+  const handleScroll = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    // User scrolled up — stop auto-scrolling
+    const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 50;
+    shouldScrollRef.current = atBottom;
+  }, [ref]);
+
+  return handleScroll;
+}`;
+
+const fullChatUi = `import { useState, useRef, useEffect, KeyboardEvent } from 'react';
+import { useStream, Message } from './useStream';
+import { StreamingMarkdown } from './StreamingMarkdown';
+
+export function ChatUI() {
+  const [input, setInput] = useState('');
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  const { messages, isStreaming, status, sendMessage, stopStream } = useStream({
+    endpoint: '/api/v1/chat/stream',
+    getToken: () => localStorage.getItem('access_token'),
+    maxRetries: 2,
+    onError: (err) => console.error('Stream error:', err),
+  });
+
+  // Auto-scroll to bottom when new content arrives
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  const handleSend = async () => {
+    const msg = input.trim();
+    if (!msg || isStreaming) return;
+    setInput('');
+    await sendMessage(msg);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
+      {/* Message list */}
+      <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: '1rem' }}>
+        {messages.map(msg => (
+          <MessageBubble key={msg.id} message={msg} />
+        ))}
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Input area */}
+      <div style={{ borderTop: '1px solid var(--border)', padding: '1rem', display: 'flex', gap: '0.75rem' }}>
+        <textarea
+          value={input}
+          onChange={e => setInput(e.target.value)}
+          onKeyDown={handleKeyDown}
+          placeholder="Message... (Enter to send, Shift+Enter for newline)"
+          disabled={isStreaming}
+          rows={1}
+          style={{
+            flex: 1, resize: 'none', background: 'var(--bg-card)',
+            border: '1px solid var(--border)', borderRadius: '8px',
+            padding: '0.75rem', color: 'var(--text)', fontSize: '0.9rem',
+          }}
+        />
+        {isStreaming ? (
+          <button onClick={stopStream} style={{ background: '#ef4444', color: 'white', border: 'none', borderRadius: '8px', padding: '0.75rem 1rem', cursor: 'pointer' }}>
+            ■ Stop
+          </button>
+        ) : (
+          <button onClick={handleSend} disabled={!input.trim()} style={{ background: '#6366f1', color: 'white', border: 'none', borderRadius: '8px', padding: '0.75rem 1rem', cursor: 'pointer' }}>
+            Send
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MessageBubble({ message }: { message: Message }) {
+  return (
+    <div style={{
+      marginBottom: '1rem',
+      display: 'flex',
+      justifyContent: message.role === 'user' ? 'flex-end' : 'flex-start',
+    }}>
+      <div style={{
+        maxWidth: '75%',
+        background: message.role === 'user' ? '#1e1b4b' : '#10101f',
+        border: \`1px solid \${message.status === 'error' ? '#ef4444' : 'var(--border)'}\`,
+        borderRadius: '12px',
+        padding: '0.75rem 1rem',
+        fontSize: '0.9rem',
+      }}>
+        {message.role === 'assistant' ? (
+          <StreamingMarkdown
+            content={message.content}
+            isStreaming={message.status === 'streaming'}
+          />
+        ) : (
+          <p style={{ margin: 0 }}>{message.content}</p>
+        )}
+        {message.status === 'error' && (
+          <p style={{ color: '#f87171', fontSize: '0.8rem', margin: '0.5rem 0 0' }}>
+            ⚠️ {message.error}
+          </p>
+        )}
+        {message.usage && (
+          <p style={{ color: '#64748b', fontSize: '0.7rem', margin: '0.5rem 0 0' }}>
+            {message.usage.input} in / {message.usage.output} out tokens
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}`;
+---
+
+<BookLayout title="Production Streaming Patterns" chapterNum="10" description="Complete useStream hook, token throttling, streaming markdown, auto-scroll, and a full production chat UI component.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 10 · Frontend Streaming</div>
+    <h1 class="chapter-title">Production Streaming Patterns</h1>
+    <p class="chapter-description">Assemble everything into production-quality React: a complete <code>useStream</code> hook with retry logic, token throttling for smooth rendering, streaming markdown with syntax highlighting, and a full chat UI component.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">🪝 Complete <code>useStream</code> Hook</h2>
+    <p>This hook encapsulates all streaming concerns: connection management, SSE parsing, optimistic UI, retry with backoff, and cleanup. Drop it into any chat UI.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">tsx · hooks/useStream.ts</div>
+      <Code code={useStreamHook} lang="typescript" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-pro">
+      <div class="callout-icon">✅</div>
+      <div class="callout-body">
+        <div class="callout-label">Key Design Decisions</div>
+        <p><strong>Optimistic UI</strong>: The user and assistant messages are added to state <em>before</em> the stream starts. The assistant message starts with <code>content: ''</code> and <code>status: 'streaming'</code> — tokens stream directly into it. If the stream fails, the message switches to <code>status: 'error'</code>. This gives instant visual feedback and no layout shift.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">⚡ Token Throttling</h2>
+    <p>Claude can output 50+ tokens per second. Without throttling, you trigger 50+ React re-renders per second — each causing a reconciliation pass. Batch updates per animation frame.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">tsx · hooks/useTokenThrottle.ts</div>
+      <Code code={throttledUpdates} lang="typescript" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-info">
+      <div class="callout-icon">ℹ️</div>
+      <div class="callout-body">
+        <div class="callout-label">React 18 Automatic Batching</div>
+        <p>React 18 automatically batches state updates from async code (promises, setTimeout). But <code>requestAnimationFrame</code> callbacks are still batched per-frame by the browser. For high-frequency token updates, explicit RAF batching is the most reliable approach regardless of React version.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">📝 Streaming into Markdown</h2>
+    <p>Rendering partial markdown during streaming is tricky — incomplete code blocks and headers can cause visual noise. The blinking cursor trick hides some of this.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">tsx · components/StreamingMarkdown.tsx</div>
+      <Code code={streamingMarkdown} lang="typescript" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>If asked about streaming markdown performance: "React-markdown re-renders the entire tree on every token. For long responses, consider using <code>React.memo</code> on non-streaming sections or switching to a virtual-DOM-friendly markdown renderer. Alternatively, render as plain text during streaming and convert to markdown only on <code>status: 'done'</code>."</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">💬 Full Chat UI Component</h2>
+    <p>Putting it all together: a complete production chat component using the <code>useStream</code> hook.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">tsx · components/ChatUI.tsx</div>
+      <Code code={fullChatUi} lang="typescript" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">Production Streaming Checklist</h3>
+    <table class="data-table">
+      <thead><tr><th>Concern</th><th>Solution</th></tr></thead>
+      <tbody>
+        <tr><td>Connection cleanup</td><td><code>useEffect(() => () => controller.abort(), [])</code></td></tr>
+        <tr><td>Double-invoke (StrictMode)</td><td>AbortController cleans up first run</td></tr>
+        <tr><td>Auth with POST</td><td><code>fetch</code> + <code>Authorization</code> header (not EventSource)</td></tr>
+        <tr><td>SSE chunk splitting</td><td>Buffer + parse on <code>\n\n</code></td></tr>
+        <tr><td>Render performance</td><td>Token throttling via <code>requestAnimationFrame</code></td></tr>
+        <tr><td>User stops mid-stream</td><td>Abort + set final message to <code>done</code></td></tr>
+        <tr><td>Network error mid-stream</td><td>Exponential backoff retry (2–3 attempts)</td></tr>
+        <tr><td>Auto-scroll</td><td>Track user scroll position, pause if they scroll up</td></tr>
+        <tr><td>Token cost display</td><td>Show usage from <code>done</code> event</td></tr>
+      </tbody>
+    </table>
+
+  </div>
+</BookLayout>

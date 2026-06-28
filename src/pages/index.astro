@@ -1,11 +1,207 @@
 ---
-import Welcome from '../components/Welcome.astro';
-import Layout from '../layouts/Layout.astro';
+import BookLayout from "../layouts/BookLayout.astro";
 
-// Welcome to Astro! Wondering what to do next? Check out the Astro documentation at https://docs.astro.build
-// Don't want to use any of this? Delete everything in this file, the `assets`, `components`, and `layouts` directories, and start fresh.
+const sections = [
+    {
+        label: "Python",
+        color: "#3b82f6",
+        chapters: [
+            {
+                num: "01",
+                slug: "01-python-fundamentals",
+                title: "Python Fundamentals",
+                desc: "GIL internals, async/await, type hints, decorators, generators, context managers.",
+            },
+            {
+                num: "02",
+                slug: "02-python-patterns",
+                title: "Patterns & Gotchas",
+                desc: "Mutable defaults, late binding, __slots__, ABCs, functools, common interview traps.",
+            },
+        ],
+    },
+    {
+        label: "FastAPI",
+        color: "#10b981",
+        chapters: [
+            {
+                num: "03",
+                slug: "03-fastapi-core",
+                title: "FastAPI Core",
+                desc: "Project structure, routers, middleware, CORS, lifespan hooks, background tasks.",
+            },
+            {
+                num: "04",
+                slug: "04-fastapi-database",
+                title: "Database with SQLAlchemy",
+                desc: "Async SQLAlchemy, Alembic migrations, repository pattern, transactions, pooling.",
+            },
+            {
+                num: "05",
+                slug: "05-fastapi-auth",
+                title: "Auth & Validation",
+                desc: "Pydantic v2 deep dive, OAuth2 + JWT, refresh tokens, password hashing, RBAC.",
+            },
+            {
+                num: "06",
+                slug: "06-fastapi-di-testing",
+                title: "DI & Testing",
+                desc: "Depends() in depth, dependency chains, pytest, async tests, dependency overrides.",
+            },
+        ],
+    },
+    {
+        label: "Streaming",
+        color: "#8b5cf6",
+        chapters: [
+            {
+                num: "07",
+                slug: "07-sse-streaming-backend",
+                title: "SSE & Streaming (Backend)",
+                desc: "SSE protocol internals, FastAPI StreamingResponse, async generators, heartbeat, error events.",
+            },
+            {
+                num: "08",
+                slug: "08-anthropic-fastapi",
+                title: "Anthropic SDK + FastAPI",
+                desc: "Client setup, Messages API, streaming, tool use, token budgets, retry/error handling.",
+            },
+            {
+                num: "09",
+                slug: "09-react-streaming",
+                title: "React Streaming (Frontend)",
+                desc: "EventSource API, fetch + ReadableStream, partial JSON, abort controllers, loading states.",
+            },
+            {
+                num: "10",
+                slug: "10-streaming-patterns",
+                title: "Production Streaming Patterns",
+                desc: "Custom useStream hook, optimistic UI, reconnection, streaming into markdown renderer.",
+            },
+        ],
+    },
+    {
+        label: "Prompt Engineering",
+        color: "#f59e0b",
+        chapters: [
+            {
+                num: "11",
+                slug: "11-prompt-engineering",
+                title: "Prompt Engineering",
+                desc: "System/user/assistant roles, few-shot, chain-of-thought, XML structuring, Claude tips.",
+            },
+            {
+                num: "12",
+                slug: "12-advanced-prompting",
+                title: "Advanced Prompting",
+                desc: "Templates, structured outputs, evaluation strategies, A/B testing, failure modes.",
+            },
+        ],
+    },
+    {
+        label: "Vectors & RAG",
+        color: "#ec4899",
+        chapters: [
+            {
+                num: "13",
+                slug: "13-embeddings",
+                title: "Embeddings Deep Dive",
+                desc: "What embeddings are, vector spaces, cosine similarity, choosing models, batching.",
+            },
+            {
+                num: "14",
+                slug: "14-vector-databases-rag",
+                title: "Vector DBs & RAG",
+                desc: "pgvector, ChromaDB, chunking strategies, full RAG pipeline, hybrid search.",
+            },
+        ],
+    },
+    {
+        label: "Security",
+        color: "#ef4444",
+        chapters: [
+            {
+                num: "15",
+                slug: "15-llm-security",
+                title: "LLM Security",
+                desc: "Prompt injection attacks, jailbreaking, defense patterns, input sanitization, output validation.",
+            },
+        ],
+    },
+];
 ---
 
-<Layout>
-	<Welcome />
-</Layout>
+<BookLayout title="Interview Prep — Overview">
+    <div class="home-hero">
+        <div
+            style="font-size:0.75rem;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#6366f1;margin-bottom:0.75rem;"
+        >
+            Full-Stack LLM Developer · Junior 2 / Middle 1
+        </div>
+        <h1
+            style="font-size:2.8rem;font-weight:800;background:linear-gradient(135deg,#f1f5f9 0%,#94a3b8 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;margin:0 0 1rem;line-height:1.2;"
+        >
+            Interview Prep Book
+        </h1>
+        <p
+            style="font-size:1.1rem;color:var(--text-muted);max-width:660px;margin:0 0 2rem;"
+        >
+            15 focused chapters covering Python, FastAPI, LLM streaming, prompt
+            engineering, vector databases, and LLM security — with
+            professional-level code examples throughout.
+        </p>
+
+        <div style="display:flex;gap:0.75rem;flex-wrap:wrap;">
+            <div
+                style="background:rgba(99,102,241,0.1);border:1px solid rgba(99,102,241,0.25);border-radius:8px;padding:0.6rem 1rem;font-size:0.85rem;"
+            >
+                <span style="color:#6366f1;font-weight:700;">15</span>
+                <span style="color:var(--text-muted);">chapters</span>
+            </div>
+            <div
+                style="background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.25);border-radius:8px;padding:0.6rem 1rem;font-size:0.85rem;"
+            >
+                <span style="color:#10b981;font-weight:700;">Claude API</span>
+                <span style="color:var(--text-muted);">preferred</span>
+            </div>
+            <div
+                style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.25);border-radius:8px;padding:0.6rem 1rem;font-size:0.85rem;"
+            >
+                <span style="color:#f59e0b;font-weight:700;"
+                    >React + Python</span
+                >
+                <span style="color:var(--text-muted);">full-stack</span>
+            </div>
+        </div>
+    </div>
+
+    {
+        sections.map((section) => (
+            <div>
+                <div
+                    style={`padding:1.5rem 2.5rem 0.5rem;font-size:0.7rem;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:${section.color};`}
+                >
+                    {section.label}
+                </div>
+                <div class="chapters-grid" style="padding-top:0.5rem;">
+                    {section.chapters.map((ch) => (
+                        <a href={`/chapters/${ch.slug}`} class="chapter-card">
+                            <div class="card-num">Chapter {ch.num}</div>
+                            <div class="card-title">{ch.title}</div>
+                            <div class="card-desc">{ch.desc}</div>
+                        </a>
+                    ))}
+                </div>
+            </div>
+        ))
+    }
+
+    <div
+        style="padding:2rem 2.5rem 3rem;border-top:1px solid var(--border);margin-top:1rem;"
+    >
+        <div style="font-size:0.8rem;color:var(--text-muted);">
+            Start with what you're least confident in — each chapter is
+            self-contained.
+        </div>
+    </div>
+</BookLayout>

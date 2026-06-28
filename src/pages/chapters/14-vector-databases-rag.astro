@@ -1,0 +1,461 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const pgvector = `-- ── pgvector: Vector similarity in PostgreSQL ────────────────────────
+-- Install extension (run once per database)
+CREATE EXTENSION IF NOT EXISTS vector;
+
+-- Create table with vector column
+CREATE TABLE documents (
+    id          SERIAL PRIMARY KEY,
+    content     TEXT NOT NULL,
+    metadata    JSONB DEFAULT '{}',
+    embedding   vector(1536),  -- OpenAI text-embedding-3-small dimensions
+    created_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Create HNSW index for fast approximate nearest neighbor search
+-- HNSW = Hierarchical Navigable Small World — state of the art ANN
+CREATE INDEX ON documents USING hnsw (embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+-- m: number of connections per node (higher = better recall, more memory)
+-- ef_construction: search size during construction (higher = better quality)
+
+-- Alternative: IVFFlat (faster to build, slightly lower recall)
+CREATE INDEX ON documents USING ivfflat (embedding vector_cosine_ops)
+    WITH (lists = 100);  -- lists ≈ sqrt(n_rows) is a good starting point
+
+-- ── Similarity queries ────────────────────────────────────────────────
+-- Find 10 most similar documents using cosine distance
+SELECT id, content, metadata,
+       1 - (embedding <=> $1::vector) AS similarity  -- <=> = cosine distance
+FROM documents
+WHERE metadata->>'category' = 'python'               -- Pre-filter by metadata
+ORDER BY embedding <=> $1::vector                    -- Sort by distance
+LIMIT 10;
+
+-- Operators:
+-- <=>  cosine distance (most common for text)
+-- <->  L2 (euclidean) distance
+-- <#>  negative inner product (use for normalized vectors)
+
+-- ── Hybrid search: combine vector + full-text ─────────────────────────
+SELECT id, content,
+       (1 - (embedding <=> $1::vector)) * 0.7         -- semantic score (70%)
+       + ts_rank(to_tsvector('english', content),
+                 plainto_tsquery('english', $2)) * 0.3 -- keyword score (30%)
+       AS combined_score
+FROM documents
+ORDER BY combined_score DESC
+LIMIT 10;`;
+
+const pgvectorPython = `# ── SQLAlchemy with pgvector ──────────────────────────────────────────
+from pgvector.sqlalchemy import Vector
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Document(Base):
+    __tablename__ = "documents"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    content: Mapped[str] = mapped_column(Text)
+    metadata_: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)
+    embedding: Mapped[list[float]] = mapped_column(Vector(1536))
+
+# ── Repository with vector search ────────────────────────────────────
+from sqlalchemy import select, func
+from pgvector.sqlalchemy import cosine_distance
+
+class DocumentRepository:
+    def __init__(self, session: AsyncSession):
+        self._session = session
+
+    async def insert(
+        self,
+        content: str,
+        embedding: list[float],
+        metadata: dict | None = None,
+    ) -> Document:
+        doc = Document(content=content, embedding=embedding, metadata_=metadata or {})
+        self._session.add(doc)
+        await self._session.flush()
+        return doc
+
+    async def search(
+        self,
+        query_embedding: list[float],
+        top_k: int = 10,
+        filter_metadata: dict | None = None,
+        min_similarity: float = 0.5,
+    ) -> list[tuple[Document, float]]:
+        # cosine_distance returns 0 (identical) to 2 (opposite)
+        # similarity = 1 - distance
+        stmt = (
+            select(Document, (1 - cosine_distance(Document.embedding, query_embedding)).label("similarity"))
+            .where(1 - cosine_distance(Document.embedding, query_embedding) >= min_similarity)
+            .order_by(cosine_distance(Document.embedding, query_embedding))
+            .limit(top_k)
+        )
+        if filter_metadata:
+            for key, value in filter_metadata.items():
+                stmt = stmt.where(Document.metadata_[key].astext == str(value))
+
+        result = await self._session.execute(stmt)
+        return [(row.Document, row.similarity) for row in result]`;
+
+const chromadb = `import chromadb
+from chromadb import Settings
+
+# ── In-memory (development) ───────────────────────────────────────────
+client = chromadb.Client()
+
+# ── Persistent (production) ───────────────────────────────────────────
+client = chromadb.PersistentClient(
+    path="./chroma_db",
+    settings=Settings(anonymized_telemetry=False),
+)
+
+# ── Collections (like tables) ─────────────────────────────────────────
+collection = client.get_or_create_collection(
+    name="documents",
+    metadata={"hnsw:space": "cosine"},  # cosine, l2, or ip (inner product)
+)
+
+# ── Adding documents ─────────────────────────────────────────────────
+collection.upsert(
+    ids=["doc_1", "doc_2", "doc_3"],
+    documents=["FastAPI is a modern web framework", "Python async/await explained", "React hooks tutorial"],
+    metadatas=[
+        {"category": "python", "author": "tiangolo"},
+        {"category": "python", "author": "realpython"},
+        {"category": "javascript", "author": "dan"},
+    ],
+    # embeddings optional — if omitted, Chroma embeds using default model
+    # For production, generate embeddings yourself and pass them:
+    embeddings=[[0.1, 0.2, ...], ...],
+)
+
+# ── Querying ──────────────────────────────────────────────────────────
+results = collection.query(
+    query_texts=["How do I use async in Python?"],  # Chroma embeds this
+    # OR: query_embeddings=[[0.1, 0.2, ...]] if you pre-embed
+    n_results=5,
+    where={"category": "python"},  # Metadata filter
+    include=["documents", "metadatas", "distances"],
+)
+
+# Results structure
+for i, (doc, meta, dist) in enumerate(zip(
+    results["documents"][0],
+    results["metadatas"][0],
+    results["distances"][0],
+)):
+    similarity = 1 - dist  # Chroma returns cosine distance
+    print(f"{i+1}. [{similarity:.3f}] {doc[:50]}...")`;
+
+const chunking = `from dataclasses import dataclass
+
+@dataclass
+class Chunk:
+    text: str
+    metadata: dict
+    token_count: int
+
+# ── Strategy 1: Fixed-size chunking ──────────────────────────────────
+def chunk_fixed_size(
+    text: str,
+    chunk_size: int = 512,    # tokens
+    chunk_overlap: int = 64,  # token overlap between chunks
+    metadata: dict | None = None,
+) -> list[Chunk]:
+    import tiktoken
+    enc = tiktoken.encoding_for_model("text-embedding-3-small")
+    tokens = enc.encode(text)
+    chunks = []
+    for i in range(0, len(tokens), chunk_size - chunk_overlap):
+        chunk_tokens = tokens[i:i + chunk_size]
+        chunk_text = enc.decode(chunk_tokens)
+        chunks.append(Chunk(
+            text=chunk_text,
+            metadata={**(metadata or {}), "chunk_index": len(chunks)},
+            token_count=len(chunk_tokens),
+        ))
+    return chunks
+
+# ── Strategy 2: Sentence-based chunking ──────────────────────────────
+import nltk
+nltk.download("punkt", quiet=True)
+
+def chunk_by_sentences(
+    text: str,
+    max_tokens: int = 512,
+    overlap_sentences: int = 2,
+    metadata: dict | None = None,
+) -> list[Chunk]:
+    from nltk.tokenize import sent_tokenize
+    import tiktoken
+
+    enc = tiktoken.encoding_for_model("text-embedding-3-small")
+    sentences = sent_tokenize(text)
+    chunks = []
+    current_sents = []
+    current_tokens = 0
+
+    for sent in sentences:
+        sent_tokens = len(enc.encode(sent))
+        if current_tokens + sent_tokens > max_tokens and current_sents:
+            chunk_text = " ".join(current_sents)
+            chunks.append(Chunk(text=chunk_text, metadata=metadata or {}, token_count=current_tokens))
+            # Overlap: keep last N sentences for context continuity
+            current_sents = current_sents[-overlap_sentences:]
+            current_tokens = sum(len(enc.encode(s)) for s in current_sents)
+        current_sents.append(sent)
+        current_tokens += sent_tokens
+
+    if current_sents:
+        chunks.append(Chunk(text=" ".join(current_sents), metadata=metadata or {}, token_count=current_tokens))
+    return chunks
+
+# ── Chunking guidelines ───────────────────────────────────────────────
+# Chunk size too small: loses context, many chunks to retrieve
+# Chunk size too large: dilutes relevance, hits context limit
+# Sweet spot: 256-512 tokens for most use cases
+# Overlap: 10-20% of chunk size prevents important context from splitting`;
+
+const ragPipeline = `import asyncio
+from dataclasses import dataclass
+from typing import AsyncGenerator
+
+@dataclass
+class RAGResponse:
+    answer: str
+    sources: list[dict]
+    input_tokens: int
+    output_tokens: int
+
+async def rag_pipeline(
+    question: str,
+    collection: chromadb.Collection,
+    llm_client: AsyncAnthropic,
+    embed_fn,
+    top_k: int = 5,
+) -> RAGResponse:
+    """
+    Full RAG pipeline:
+    1. Embed the question
+    2. Retrieve relevant chunks
+    3. Build context-augmented prompt
+    4. Generate answer
+    """
+
+    # ── Step 1: Embed query ───────────────────────────────────────────
+    query_embedding = await embed_fn(question)
+
+    # ── Step 2: Retrieve relevant chunks ─────────────────────────────
+    results = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=top_k,
+        include=["documents", "metadatas", "distances"],
+    )
+
+    retrieved = [
+        {
+            "content": doc,
+            "metadata": meta,
+            "similarity": 1 - dist,
+        }
+        for doc, meta, dist in zip(
+            results["documents"][0],
+            results["metadatas"][0],
+            results["distances"][0],
+        )
+    ]
+
+    # Filter by minimum similarity
+    retrieved = [r for r in retrieved if r["similarity"] >= 0.6]
+
+    if not retrieved:
+        return RAGResponse(
+            answer="I couldn't find relevant information in the knowledge base.",
+            sources=[],
+            input_tokens=0,
+            output_tokens=0,
+        )
+
+    # ── Step 3: Build augmented prompt ───────────────────────────────
+    context = "\\n\\n---\\n\\n".join([
+        f"Source {i+1} (similarity: {r['similarity']:.2f}):\\n{r['content']}"
+        for i, r in enumerate(retrieved)
+    ])
+
+    system = """You are a helpful assistant. Answer the user's question using
+ONLY the provided context. If the context doesn't contain the answer, say so.
+Cite sources by number (e.g., "According to Source 1...").
+Never make up information."""
+
+    user_prompt = f"""<context>
+{context}
+</context>
+
+<question>
+{question}
+</question>"""
+
+    # ── Step 4: Generate answer ───────────────────────────────────────
+    response = await llm_client.messages.create(
+        model="claude-opus-4-8",
+        max_tokens=1024,
+        system=system,
+        messages=[{"role": "user", "content": user_prompt}],
+        temperature=0,  # Factual answers — no creativity needed
+    )
+
+    return RAGResponse(
+        answer=response.content[0].text,
+        sources=retrieved,
+        input_tokens=response.usage.input_tokens,
+        output_tokens=response.usage.output_tokens,
+    )`;
+---
+
+<BookLayout title="Vector Databases & RAG" chapterNum="14" description="pgvector with SQLAlchemy, ChromaDB, chunking strategies, and the complete RAG pipeline with hybrid search.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 14 · Vectors & RAG</div>
+    <h1 class="chapter-title">Vector Databases & RAG</h1>
+    <p class="chapter-description">Retrieval-Augmented Generation (RAG) grounds LLMs in your data. Build the complete pipeline: store embeddings in pgvector or ChromaDB, chunk documents intelligently, retrieve the right context, and generate grounded answers.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <!-- RAG pipeline SVG -->
+    <div class="diagram" style="margin-bottom:2rem;">
+      <div class="diagram-title">RAG Pipeline — Ingestion & Query</div>
+      <svg viewBox="0 0 720 260" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:720px;display:block;margin:0 auto;">
+        <defs>
+          <marker id="ra" markerWidth="7" markerHeight="6" refX="5" refY="3" orient="auto">
+            <path d="M0,0 L7,3 L0,6 Z" fill="#6366f1"/>
+          </marker>
+          <marker id="rb" markerWidth="7" markerHeight="6" refX="5" refY="3" orient="auto">
+            <path d="M0,0 L7,3 L0,6 Z" fill="#10b981"/>
+          </marker>
+        </defs>
+
+        <!-- Ingestion lane -->
+        <rect x="10" y="15" width="700" height="5" rx="2" fill="rgba(99,102,241,0.15)"/>
+        <text x="15" y="12" fill="#6366f1" font-size="9" font-weight="700">INGESTION</text>
+
+        <rect x="10" y="25" width="110" height="44" rx="7" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.5"/>
+        <text x="65" y="43" text-anchor="middle" fill="#a5b4fc" font-size="10" font-weight="700">Documents</text>
+        <text x="65" y="59" text-anchor="middle" fill="#64748b" font-size="9">PDF, text, code</text>
+
+        <rect x="155" y="25" width="110" height="44" rx="7" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.5"/>
+        <text x="210" y="43" text-anchor="middle" fill="#a5b4fc" font-size="10" font-weight="700">Chunk</text>
+        <text x="210" y="59" text-anchor="middle" fill="#64748b" font-size="9">512 tok + overlap</text>
+
+        <rect x="300" y="25" width="110" height="44" rx="7" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="355" y="43" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="700">Embed</text>
+        <text x="355" y="59" text-anchor="middle" fill="#64748b" font-size="9">embedding model</text>
+
+        <rect x="445" y="25" width="110" height="44" rx="7" fill="#1e3a5f" stroke="#3b82f6" stroke-width="1.5"/>
+        <text x="500" y="43" text-anchor="middle" fill="#93c5fd" font-size="10" font-weight="700">Store</text>
+        <text x="500" y="59" text-anchor="middle" fill="#64748b" font-size="9">pgvector / Chroma</text>
+
+        <line x1="120" y1="47" x2="153" y2="47" stroke="#6366f1" stroke-width="1.5" marker-end="url(#ra)"/>
+        <line x1="265" y1="47" x2="298" y2="47" stroke="#6366f1" stroke-width="1.5" marker-end="url(#ra)"/>
+        <line x1="410" y1="47" x2="443" y2="47" stroke="#6366f1" stroke-width="1.5" marker-end="url(#ra)"/>
+
+        <!-- Query lane -->
+        <rect x="10" y="145" width="700" height="5" rx="2" fill="rgba(16,185,129,0.15)"/>
+        <text x="15" y="142" fill="#10b981" font-size="9" font-weight="700">QUERY</text>
+
+        <rect x="10" y="155" width="110" height="44" rx="7" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="65" y="173" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="700">User Query</text>
+        <text x="65" y="189" text-anchor="middle" fill="#64748b" font-size="9">"How do I..."</text>
+
+        <rect x="155" y="155" width="110" height="44" rx="7" fill="#14532d" stroke="#10b981" stroke-width="1.5"/>
+        <text x="210" y="173" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="700">Embed Query</text>
+        <text x="210" y="189" text-anchor="middle" fill="#64748b" font-size="9">same model</text>
+
+        <rect x="300" y="155" width="110" height="44" rx="7" fill="#1e3a5f" stroke="#3b82f6" stroke-width="1.5"/>
+        <text x="355" y="173" text-anchor="middle" fill="#93c5fd" font-size="10" font-weight="700">Retrieve</text>
+        <text x="355" y="189" text-anchor="middle" fill="#64748b" font-size="9">top-k similar</text>
+
+        <rect x="445" y="155" width="110" height="44" rx="7" fill="#3b1f5e" stroke="#8b5cf6" stroke-width="1.5"/>
+        <text x="500" y="173" text-anchor="middle" fill="#c4b5fd" font-size="10" font-weight="700">Augment</text>
+        <text x="500" y="189" text-anchor="middle" fill="#64748b" font-size="9">query + context</text>
+
+        <rect x="590" y="155" width="110" height="44" rx="7" fill="#422006" stroke="#f59e0b" stroke-width="1.5"/>
+        <text x="645" y="173" text-anchor="middle" fill="#fcd34d" font-size="10" font-weight="700">Generate</text>
+        <text x="645" y="189" text-anchor="middle" fill="#64748b" font-size="9">Claude w/ context</text>
+
+        <line x1="120" y1="177" x2="153" y2="177" stroke="#10b981" stroke-width="1.5" marker-end="url(#rb)"/>
+        <line x1="265" y1="177" x2="298" y2="177" stroke="#10b981" stroke-width="1.5" marker-end="url(#rb)"/>
+        <line x1="410" y1="177" x2="443" y2="177" stroke="#10b981" stroke-width="1.5" marker-end="url(#rb)"/>
+        <line x1="555" y1="177" x2="588" y2="177" stroke="#10b981" stroke-width="1.5" marker-end="url(#rb)"/>
+
+        <!-- Vector DB connection -->
+        <line x1="500" y1="69" x2="500" y2="153" stroke="#3b82f6" stroke-width="1.5" stroke-dasharray="4" marker-end="url(#rb)"/>
+        <line x1="355" y1="153" x2="500" y2="153" stroke="#3b82f6" stroke-width="1.5" stroke-dasharray="4"/>
+        <text x="420" y="142" fill="#3b82f6" font-size="8" text-anchor="middle">cosine search</text>
+      </svg>
+    </div>
+
+    <h2 class="section-title">🐘 pgvector — Vectors in PostgreSQL</h2>
+    <p>If you're already using PostgreSQL, pgvector lets you store and search vectors in the same database — no additional service needed.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">sql · pgvector setup + queries</div>
+      <Code code={pgvector} lang="sql" theme="github-dark" />
+    </div>
+
+    <div class="code-wrap">
+      <div class="code-label">python · SQLAlchemy + pgvector</div>
+      <Code code={pgvectorPython} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🔵 ChromaDB</h2>
+    <p>ChromaDB is the easiest vector database to get started with. In-memory for development, persistent for production, no infra required.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · ChromaDB setup + queries</div>
+      <Code code={chromadb} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">✂️ Chunking Strategies</h2>
+    <p>How you chunk your documents dramatically affects retrieval quality. Chunks too small lose context; chunks too large dilute relevance.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · chunking strategies</div>
+      <Code code={chunking} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">🔄 Complete RAG Pipeline</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · rag_pipeline.py</div>
+      <Code code={ragPipeline} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>If asked to describe a RAG system, hit these points: (1) Ingestion: chunk → embed → store in vector DB; (2) Query: embed query → cosine similarity search → retrieve top-k chunks; (3) Generation: build prompt with retrieved context → LLM generates grounded answer. Key details: same embedding model for both ingestion and query, chunk overlap for context continuity, minimum similarity threshold to filter irrelevant results.</p>
+      </div>
+    </div>
+
+    <h3 class="sub-title">pgvector vs ChromaDB vs Pinecone</h3>
+    <table class="data-table">
+      <thead><tr><th>Feature</th><th>pgvector</th><th>ChromaDB</th><th>Pinecone</th></tr></thead>
+      <tbody>
+        <tr><td>Setup complexity</td><td>Low (extension)</td><td>Very low</td><td>Medium (managed)</td></tr>
+        <tr><td>Infrastructure</td><td>Your Postgres</td><td>Local/Docker</td><td>Cloud (paid)</td></tr>
+        <tr><td>Scale</td><td>100M+ vectors</td><td>~1M vectors</td><td>Billions</td></tr>
+        <tr><td>ACID transactions</td><td>Yes (Postgres)</td><td>No</td><td>No</td></tr>
+        <tr><td>Metadata filtering</td><td>Full SQL</td><td>Basic</td><td>Good</td></tr>
+        <tr><td>Best for</td><td>Production + existing Postgres</td><td>Dev/prototyping</td><td>Large-scale managed</td></tr>
+      </tbody>
+    </table>
+
+  </div>
+</BookLayout>

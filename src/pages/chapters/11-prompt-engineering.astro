@@ -1,0 +1,417 @@
+---
+import BookLayout from '../../layouts/BookLayout.astro';
+import { Code } from 'astro:components';
+
+const systemPromptAnatomy = `# The full structure of an Anthropic API call
+response = await client.messages.create(
+    model="claude-opus-4-8",
+    max_tokens=4096,
+
+    # ── System prompt: Claude's persistent identity & instructions ────
+    system="""You are DevBot, a senior full-stack engineer specializing in
+    Python and React. You are direct, precise, and always write complete,
+    working code with type hints.
+
+    When asked a coding question:
+    1. Provide a complete, runnable solution first
+    2. Then explain key decisions
+    3. Flag any security or performance concerns
+
+    Output format: Use markdown. Use code blocks with language tags.
+    Be concise — the user is experienced.""",
+
+    # ── Conversation history ─────────────────────────────────────────
+    messages=[
+        # Few-shot example (optional but powerful)
+        {"role": "user", "content": "How do I read a file in Python?"},
+        {"role": "assistant", "content": "\`\`\`python\\nwith open('file.txt') as f:\\n    content = f.read()\\n\`\`\`\\nUse \`Path\` from \`pathlib\` for production code."},
+        # Actual user question
+        {"role": "user", "content": "Now show me async file reading."},
+    ],
+)
+
+# ── Assistant Prefill: control response format ───────────────────────
+# Add a partial assistant message to force response start
+messages = [
+    {"role": "user", "content": "Extract the user's intent as JSON."},
+    {"role": "assistant", "content": "{"},  # Forces JSON response from first char
+]
+response = await client.messages.create(
+    model="claude-opus-4-8",
+    max_tokens=256,
+    messages=messages,
+)
+full_json = "{" + response.content[0].text  # Prepend the prefill`;
+
+const goodSystemPrompt = `# Production system prompt — well structured with XML tags
+
+CODING_ASSISTANT_SYSTEM = """
+<identity>
+You are a senior Python/FastAPI engineer with 10 years of experience.
+You specialize in LLM integration, async Python, and API design.
+Name: CodeBot | Persona: Direct, precise, helpful
+</identity>
+
+<expertise>
+- FastAPI, SQLAlchemy, Alembic, Pydantic v2
+- Anthropic Claude API, streaming, tool use
+- React, TypeScript, SSE streaming
+- PostgreSQL, pgvector, Redis
+- Testing: pytest, httpx AsyncClient
+</expertise>
+
+<response_rules>
+ALWAYS:
+- Provide complete, runnable code (not snippets with "...")
+- Include type hints and proper imports
+- Mention security implications when relevant
+- Use markdown with syntax-highlighted code blocks
+
+NEVER:
+- Give incomplete code examples
+- Suggest deprecated APIs or patterns
+- Add unnecessary caveats or disclaimers
+- Start with "Of course!", "Sure!", "Great question!"
+</response_rules>
+
+<output_format>
+For code questions:
+1. Complete solution first (no preamble)
+2. Brief explanation of key decisions (2-3 sentences)
+3. [Optional] "Watch out:" for gotchas
+
+For conceptual questions:
+1. Direct answer (1-2 sentences)
+2. Code example if helpful
+3. When to use / when not to use
+</output_format>
+"""
+
+# Why XML tags? Claude was trained on code/markup. Tags provide
+# explicit structure that Claude reliably respects — unlike prose
+# instructions that can blur together.`;
+
+const fewShot = `# Few-shot example: teaching format and quality through examples
+
+EXTRACTION_SYSTEM = """Extract the user's intent and entities. Return valid JSON only.
+
+<examples>
+<example>
+User: "Book a flight from NYC to London on March 15 for 2 adults"
+Assistant: {"intent":"book_flight","origin":"NYC","destination":"London","date":"2025-03-15","passengers":2}
+</example>
+
+<example>
+User: "What's the weather in Tokyo tomorrow?"
+Assistant: {"intent":"weather_query","location":"Tokyo","date":"relative:tomorrow"}
+</example>
+
+<example>
+User: "Cancel reservation #AB123"
+Assistant: {"intent":"cancel_booking","booking_id":"AB123"}
+</example>
+</examples>
+
+Rules:
+- Return ONLY valid JSON — no prose, no markdown
+- If uncertain about a field, omit it rather than guessing
+- For dates: use ISO 8601 (YYYY-MM-DD) or "relative:X" for relative dates
+"""
+
+# Why 3+ examples?
+# - 1 example: Claude learns the format
+# - 2-3 examples: Claude learns the pattern (not just the format)
+# - 5+ examples: Claude learns edge cases too
+#
+# Choose diverse examples that cover different input types and
+# show how to handle ambiguous or missing information.
+
+async def extract_intent(text: str) -> dict:
+    response = await client.messages.create(
+        model="claude-opus-4-8",
+        max_tokens=256,
+        system=EXTRACTION_SYSTEM,
+        messages=[{"role": "user", "content": text}],
+        temperature=0,  # 0 = deterministic for structured extraction
+    )
+    return json.loads(response.content[0].text)`;
+
+const chainOfThought = `# Chain-of-Thought: force reasoning before answering
+
+COT_SYSTEM = """When given a complex problem, reason through it step by step
+before giving your final answer.
+
+Use this format:
+<thinking>
+[Detailed step-by-step reasoning. Explore different angles.
+Be thorough here — this is your scratchpad.]
+</thinking>
+
+<answer>
+[Your final, concise answer based on the reasoning above.]
+</answer>"""
+
+# When to use CoT:
+# ✓ Complex multi-step reasoning
+# ✓ Math and logic problems
+# ✓ Debugging subtle bugs
+# ✓ Architecture decisions with trade-offs
+# ✗ Simple factual questions (wastes tokens)
+# ✗ Format extraction (use structured prompts instead)
+
+# ── Extended Thinking (Claude's native CoT) ──────────────────────────
+# Claude 3.7+ supports built-in thinking tokens (internal reasoning)
+response = await client.messages.create(
+    model="claude-opus-4-8",
+    max_tokens=16000,  # Must be large enough for thinking + response
+    thinking={
+        "type": "enabled",
+        "budget_tokens": 10000,  # Tokens Claude can use for reasoning
+    },
+    messages=[{
+        "role": "user",
+        "content": """Debug this async race condition:
+        async def process_batch(items):
+            results = []
+            for item in items:
+                result = await process_item(item)
+                results.append(result)  # Is this thread-safe?
+        """
+    }],
+)
+
+# Access thinking blocks
+for block in response.content:
+    if block.type == "thinking":
+        print("Claude's reasoning:")
+        print(block.thinking)
+    elif block.type == "text":
+        print("\\nAnswer:")
+        print(block.text)`;
+
+const xmlStructuring = `# XML tags dramatically improve instruction following
+
+# ── Bad: prose instructions blur together ────────────────────────────
+BAD_PROMPT = """
+Review this code for security issues. The code handles user authentication.
+Also check for SQL injection. Format as JSON. Include line numbers.
+Be concise. The environment is production FastAPI.
+"""
+# Claude may miss some instructions — they all look the same
+
+# ── Good: XML provides clear structure ───────────────────────────────
+GOOD_PROMPT = """
+<task>Review the provided code for security vulnerabilities.</task>
+
+<code>
+{code}
+</code>
+
+<context>
+- Application type: Production FastAPI
+- Handles: User authentication and authorization
+- Database: PostgreSQL with SQLAlchemy
+</context>
+
+<review_criteria>
+1. SQL injection vulnerabilities
+2. Authentication bypass risks
+3. Improper input validation
+4. Data exposure risks
+5. Insecure dependencies
+</review_criteria>
+
+<output_format>
+Return JSON matching this schema exactly:
+{{
+  "severity": "critical|high|medium|low|clean",
+  "issues": [
+    {{
+      "line": <int>,
+      "type": "<category>",
+      "description": "<what the issue is>",
+      "fix": "<concrete fix>"
+    }}
+  ],
+  "summary": "<2-sentence overall assessment>"
+}}
+</output_format>
+"""
+
+# Key XML tags Claude understands well:
+# <task>      — what to do
+# <context>   — background information
+# <examples>  — demonstrations
+# <code>      — code to analyze
+# <thinking>  — prompt Claude to reason
+# <output>    — desired format
+# <rules>     — constraints
+# <input>     — user-provided data (separate from instructions)`;
+
+const claudeTips = `# Claude-specific best practices
+
+# ── 1. Be direct — don't hedge your instructions ──────────────────────
+# ✗ "Could you perhaps review this code if you have time?"
+# ✓ "Review this code and identify all security vulnerabilities."
+
+# ── 2. Positive instructions over negative ───────────────────────────
+# ✗ "Don't start with 'Of course!'"
+# ✓ "Begin your response directly with the answer."
+
+# ── 3. Put critical instructions at the END ──────────────────────────
+# Claude has a recency bias — later instructions get more weight
+# If you have a constraint that MUST be followed, put it last:
+PROMPT = """
+You are reviewing Python code...
+[...long context...]
+
+IMPORTANT: Return ONLY valid JSON. No other text.  # ← Last instruction, most weight
+"""
+
+# ── 4. Specify format with an example ───────────────────────────────
+PROMPT_WITH_FORMAT = """
+Return your analysis as JSON:
+
+Example output:
+{{"severity": "high", "issues": [...]}}
+
+Your analysis:
+"""
+
+# ── 5. Use role-playing sparingly ────────────────────────────────────
+# "You are an expert X" works, but don't over-specify personalities
+# Claude is already trained to be helpful and accurate
+# Focus on TASK instructions, not personality
+
+# ── 6. Temperature guidelines ────────────────────────────────────────
+# temperature=0.0: Deterministic. For: data extraction, code generation,
+#                  structured output, factual Q&A
+# temperature=0.3-0.5: Balanced. For: code reviews, explanations
+# temperature=0.7-1.0: Creative. For: writing, brainstorming, summaries
+
+# ── 7. Avoid "say nothing if..." patterns ────────────────────────────
+# ✗ "Only respond if the question is about Python"
+# ✓ Check user input in your code BEFORE sending to Claude
+#   This is also better for security (prevents prompt injection)`;
+---
+
+<BookLayout title="Prompt Engineering" chapterNum="11" description="System prompt anatomy, few-shot examples, chain-of-thought, XML structuring, and Claude-specific best practices.">
+  <div class="chapter-header">
+    <div class="chapter-badge">Chapter 11 · Prompt Engineering</div>
+    <h1 class="chapter-title">Prompt Engineering</h1>
+    <p class="chapter-description">The difference between a mediocre LLM integration and a great one is usually the prompts. Learn how Claude processes instructions, when to use few-shot examples, how XML structuring dramatically improves reliability, and the Claude-specific patterns that work best.</p>
+  </div>
+
+  <div class="chapter-body">
+
+    <h2 class="section-title">🏗️ Anatomy of a Claude Message</h2>
+    <p>Understanding how Claude processes each part of the API call helps you write better prompts. The system prompt is permanent context. Messages are conversation history. And you can even pre-fill Claude's response.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · full message structure</div>
+      <Code code={systemPromptAnatomy} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-info">
+      <div class="callout-icon">ℹ️</div>
+      <div class="callout-body">
+        <div class="callout-label">How Claude Uses Context</div>
+        <p>Claude reads the entire context window (system + all messages) before generating a response. It doesn't "remember" past conversations — you reconstruct conversation history by passing it in the <code>messages</code> array. This is why long conversations get expensive: you pay for all previous tokens on every call.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">📋 Anatomy of a Great System Prompt</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · production system prompt</div>
+      <Code code={goodSystemPrompt} lang="python" theme="github-dark" />
+    </div>
+
+    <!-- System prompt anatomy diagram -->
+    <div class="diagram">
+      <div class="diagram-title">System Prompt Structure</div>
+      <svg viewBox="0 0 580 280" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:580px;display:block;margin:0 auto;">
+        <!-- Outer box -->
+        <rect x="10" y="10" width="560" height="260" rx="10" fill="#0d0d1a" stroke="#6366f1" stroke-width="1.5"/>
+        <text x="290" y="32" text-anchor="middle" fill="#a5b4fc" font-size="11" font-weight="700">System Prompt</text>
+
+        <!-- Sections -->
+        <rect x="25" y="42" width="240" height="48" rx="6" fill="#1e1b4b" stroke="#6366f1" stroke-width="1"/>
+        <text x="145" y="62" text-anchor="middle" fill="#a5b4fc" font-size="10" font-weight="600">&lt;identity&gt;</text>
+        <text x="145" y="78" text-anchor="middle" fill="#64748b" font-size="9">Who Claude is, name, role</text>
+
+        <rect x="315" y="42" width="240" height="48" rx="6" fill="#1e3a5f" stroke="#3b82f6" stroke-width="1"/>
+        <text x="435" y="62" text-anchor="middle" fill="#93c5fd" font-size="10" font-weight="600">&lt;expertise&gt;</text>
+        <text x="435" y="78" text-anchor="middle" fill="#64748b" font-size="9">Domain knowledge, tools, stack</text>
+
+        <rect x="25" y="105" width="530" height="48" rx="6" fill="#14532d" stroke="#10b981" stroke-width="1"/>
+        <text x="290" y="125" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="600">&lt;response_rules&gt;</text>
+        <text x="290" y="141" text-anchor="middle" fill="#64748b" font-size="9">ALWAYS do / NEVER do — the most important section</text>
+
+        <rect x="25" y="168" width="240" height="48" rx="6" fill="#422006" stroke="#f59e0b" stroke-width="1"/>
+        <text x="145" y="188" text-anchor="middle" fill="#fcd34d" font-size="10" font-weight="600">&lt;output_format&gt;</text>
+        <text x="145" y="204" text-anchor="middle" fill="#64748b" font-size="9">Exact structure of responses</text>
+
+        <rect x="315" y="168" width="240" height="48" rx="6" fill="#3b1f5e" stroke="#8b5cf6" stroke-width="1"/>
+        <text x="435" y="188" text-anchor="middle" fill="#c4b5fd" font-size="10" font-weight="600">&lt;examples&gt;</text>
+        <text x="435" y="204" text-anchor="middle" fill="#64748b" font-size="9">Few-shot demonstrations</text>
+
+        <rect x="25" y="231" width="530" height="30" rx="6" fill="#1f2937" stroke="#6b7280" stroke-width="1"/>
+        <text x="290" y="250" text-anchor="middle" fill="#94a3b8" font-size="9">⚠️ Most important instructions go LAST (recency bias)</text>
+      </svg>
+    </div>
+
+    <h2 class="section-title">🎯 Few-Shot Prompting</h2>
+    <p>Examples are the most powerful way to teach Claude a format or behavior. They show, rather than tell, what you expect. Three well-chosen examples beat ten paragraphs of instructions.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · few-shot intent extraction</div>
+      <Code code={fewShot} lang="python" theme="github-dark" />
+    </div>
+
+    <div class="callout callout-tip">
+      <div class="callout-icon">💡</div>
+      <div class="callout-body">
+        <div class="callout-label">Interview Tip</div>
+        <p>When asked about improving LLM output quality, mention few-shot examples first. They consistently outperform longer instructions for format compliance. Add examples that show edge cases — ambiguous input, missing data, unexpected formats. The model learns from diverse examples, not just the happy path.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">🧠 Chain-of-Thought</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · CoT + extended thinking</div>
+      <Code code={chainOfThought} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">📐 XML Structuring</h2>
+    <p>XML tags are the single most reliable tool for improving Claude's instruction following. They separate different types of content — task, context, code, output format — so Claude processes each correctly.</p>
+
+    <div class="code-wrap">
+      <div class="code-label">python · XML prompt structuring</div>
+      <Code code={xmlStructuring} lang="python" theme="github-dark" />
+    </div>
+
+    <h2 class="section-title">✨ Claude-Specific Best Practices</h2>
+
+    <div class="code-wrap">
+      <div class="code-label">python · Claude-specific patterns</div>
+      <Code code={claudeTips} lang="python" theme="github-dark" />
+    </div>
+
+    <h3 class="sub-title">Quick Reference</h3>
+    <table class="data-table">
+      <thead><tr><th>Technique</th><th>When to use</th><th>Impact</th></tr></thead>
+      <tbody>
+        <tr><td>System prompt + XML</td><td>Always</td><td><span class="tag tag-green">High</span></td></tr>
+        <tr><td>Few-shot examples</td><td>Format compliance, edge cases</td><td><span class="tag tag-green">High</span></td></tr>
+        <tr><td>Assistant prefill</td><td>Force response format/start</td><td><span class="tag tag-green">High</span></td></tr>
+        <tr><td>Chain-of-thought</td><td>Complex reasoning, debugging</td><td><span class="tag tag-blue">Medium</span></td></tr>
+        <tr><td>temperature=0</td><td>Extraction, code, facts</td><td><span class="tag tag-blue">Medium</span></td></tr>
+        <tr><td>Recency placement</td><td>Critical constraints</td><td><span class="tag tag-blue">Medium</span></td></tr>
+        <tr><td>Extended thinking</td><td>Hard reasoning problems</td><td><span class="tag tag-yellow">Situational</span></td></tr>
+      </tbody>
+    </table>
+
+  </div>
+</BookLayout>
